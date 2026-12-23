@@ -1,0 +1,126 @@
+import argparse
+import fcntl
+import json
+import os
+import signal
+import sys
+
+from common import ROOT, cap, dump, private_path, read, require_dry_run, write
+from ingest import ingest
+from notify import notify
+from sync_docs import sync_docs
+from tailor import Tailor, apply_patch, render_pdf
+from verify import check_inputs, verify
+
+
+class RunTimeout(BaseException):
+    pass
+
+
+def timed_out(signum, frame):
+    raise RunTimeout("Run timeout reached")
+
+
+def input_json(env, relative):
+    return json.loads(os.environ[env]) if os.environ.get(env) else read(private_path(relative))
+
+
+def run(args, state_path):
+    jobs_cap = cap("MAX_NEW_JOBS_PER_RUN", 5)
+    calls_cap = cap("MAX_LLM_CALLS_PER_RUN", 15)
+    seen = read(state_path) if state_path.exists() else {}
+    feeds = input_json("JOB_ASSISTANT_FEEDS_JSON", "config/feeds.json")
+    jobs, feed_errors = ingest(feeds, seen, jobs_cap)
+    summary = {"matched": len(jobs), "feed_errors": feed_errors, "llm_calls": 0, "jobs": []}
+    if args.ingest_only or not jobs:
+        return summary
+
+    quant_path = ROOT / "resume/quant_resume.local.md"
+    default_path = None
+    facts = input_json("MASTER_FACTS_JSON", "data/master_facts.json")
+    profile = input_json("JOB_PROFILE_JSON", "config/profile.json")
+    skill = os.environ.get("RESUME_TAILOR_SKILL") or private_path(
+        "skills/resume_tailor_skill.md"
+    ).read_text(encoding="utf-8")
+    workers = {}
+    remaining = calls_cap
+    from form_fill import form_fill
+
+    for job in jobs:
+        directory = ROOT / "artifacts" / job.job_hash
+        try:
+            if job.is_quant and quant_path.is_file():
+                path = quant_path
+            else:
+                if default_path is None:
+                    default_path = private_path("resume/base_resume.md") if args.no_sync else sync_docs()
+                path = default_path
+            if path not in workers:
+                base = path.read_text(encoding="utf-8")
+                check_inputs(base, facts, profile)
+                workers[path] = Tailor(base, facts, skill, remaining)
+            tailor = workers[path]
+            base = tailor.base
+            tailor.remaining = remaining
+            try:
+                patch = tailor.run(job)
+            finally:
+                remaining = tailor.remaining
+            markdown = apply_patch(base, patch, facts)
+            directory.mkdir(parents=True, exist_ok=True)
+            write(directory / "resume.md", markdown)
+            write(directory / "patch.json", dump(patch))
+            temp_pdf = directory / "resume.tmp"
+            try:
+                render_pdf(markdown, temp_pdf)
+                temp_pdf.replace(directory / "resume.pdf")
+            finally:
+                temp_pdf.unlink(missing_ok=True)
+            result = form_fill(job, profile, directory)
+            entry = verify(job, base, facts, patch, markdown, result, directory)
+            write(directory / "draft.json", dump(entry))
+            status = "draft_ready" if entry["draft_ready"] else "skipped"
+            seen[job.job_hash] = {"url_hash": job.url_hash, "status": status}
+            write(state_path, dump(seen))
+            summary["jobs"].append(entry)
+        except RunTimeout:
+            raise
+        except Exception as error:
+            summary["jobs"].append({"job_title": job.title, "company": job.company,
+                                    "error": type(error).__name__})
+
+    summary["llm_calls"] = calls_cap - remaining
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Prepare Summer 2027 job application drafts")
+    parser.add_argument("--ingest-only", action="store_true", help="Count new eligible postings")
+    parser.add_argument("--no-sync", action="store_true", help="Use the local base resume")
+    args = parser.parse_args()
+    state = ROOT / "state/seen_jobs.json"
+    try:
+        require_dry_run()
+        timeout = cap("RUN_TIMEOUT_SEC", 420)
+        if timeout == 0:
+            raise ValueError("RUN_TIMEOUT_SEC must be positive")
+        signal.signal(signal.SIGALRM, timed_out)
+        signal.alarm(timeout)
+        state.parent.mkdir(parents=True, exist_ok=True)
+        with state.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            summary = run(args, state)
+            print(dump({**summary, "jobs": len(summary["jobs"]),
+                        "job_errors": sum("error" in item for item in summary["jobs"])}))
+            if not args.ingest_only and (summary["matched"] or summary["feed_errors"]):
+                notify(summary)
+            return int(bool(summary["feed_errors"] or any("error" in item for item in summary["jobs"])))
+    except (Exception, RunTimeout, KeyboardInterrupt) as error:
+        print(f"Run failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+    finally:
+        signal.alarm(0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

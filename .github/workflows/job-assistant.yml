@@ -1,0 +1,79 @@
+name: Job assistant
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: job-assistant
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DRY_RUN_SUBMIT: "true"
+      MAX_NEW_JOBS_PER_RUN: "5"
+      MAX_LLM_CALLS_PER_RUN: "15"
+      RUN_TIMEOUT_SEC: "420"
+      JOB_ASSISTANT_FEEDS_JSON: ${{ vars.JOB_ASSISTANT_FEEDS_JSON }}
+      GOOGLE_DOC_ID: ${{ vars.GOOGLE_DOC_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      QUANT_BASE_RESUME: ${{ secrets.QUANT_BASE_RESUME }}
+      LOCAL_BASE_RESUME: ${{ secrets.LOCAL_BASE_RESUME }}
+      MASTER_FACTS_JSON: ${{ secrets.MASTER_FACTS_JSON }}
+      JOB_PROFILE_JSON: ${{ secrets.JOB_PROFILE_JSON }}
+      RESUME_TAILOR_SKILL: ${{ secrets.RESUME_TAILOR_SKILL }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+      - name: Restore deduplication state
+        uses: actions/cache/restore@v4
+        with:
+          path: state/seen_jobs.json
+          key: seen-jobs-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: seen-jobs-v1-
+      - name: Prepare drafts
+        run: |
+          if [ -n "$LOCAL_BASE_RESUME" ]; then
+            printf '%s\n' "$LOCAL_BASE_RESUME" > resume/base_resume.local.md
+          fi
+          if [ -n "$QUANT_BASE_RESUME" ]; then
+            printf '%s\n' "$QUANT_BASE_RESUME" > resume/quant_resume.local.md
+          fi
+          python src/orchestrator.py
+      - name: Save deduplication state
+        if: ${{ always() && hashFiles('state/seen_jobs.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state/seen_jobs.json
+          key: seen-jobs-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload draft resumes and screenshots
+        if: ${{ always() && github.event.repository.private }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-drafts
+          path: |
+            artifacts/**/resume.pdf
+            artifacts/**/resume.md
+            artifacts/**/draft.png
+            artifacts/**/draft.json
+          if-no-files-found: ignore
+          retention-days: 7

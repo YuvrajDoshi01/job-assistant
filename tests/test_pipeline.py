@@ -1,0 +1,221 @@
+import argparse
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import requests
+
+import form_fill
+import ingest
+import notify
+import orchestrator
+import sync_docs
+from tailor import Tailor, apply_patch, render_pdf
+from verify import check_inputs, verify
+
+BASE = "# Sample Candidate\n- Built a Python tool\n- Analyzed a dataset\n"
+FACTS = {"resume_bullets": [{"id": "python", "replaces": "Built a Python tool",
+                            "text": "Built a command-line tool in Python"}]}
+VALID_PATCH = {"operations": [
+    {"op": "replace", "line": 2, "fact_id": "python", "text": "Built a command-line tool in Python"},
+    {"op": "reorder", "start": 2, "order": [3, 2]},
+]}
+PROFILE = {"fields": {"first_name": "Sample"}, "portals": {"example.test": {
+    "form": "form", "resume": "#resume", "fields": {"first_name": "#first"},
+}}}
+JD = "<nav>Menu</nav><h2>Requirements</h2><p>Python</p><h2>Benefits</h2><p>Extras</p>"
+URL = "https://example.test/apply"
+
+
+def sample():
+    return ingest.make_job("Summer 2027 Software Engineering Intern", "Example",
+                           "Boston, MA", URL, JD)
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        browser_env = {key: os.environ[key] for key in ("PLAYWRIGHT_BROWSERS_PATH", "PATH", "HOME")
+                       if key in os.environ}
+        env = patch.dict(os.environ, {**browser_env, "DRY_RUN_SUBMIT": "true",
+                                     "OPENAI_API_KEY": "test"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_filter_clean_and_dedup(self):
+        job = sample()
+        self.assertEqual(job.description, "Python")
+        self.assertEqual(ingest.canonical_url(URL + "/?utm_term=ad"), URL)
+        self.assertIsNone(ingest.make_job(job.title, job.company, "London, UK", URL, JD))
+        self.assertIsNone(ingest.make_job("Summer 2026 Quant Developer Intern", job.company,
+                                         job.location, URL, JD))
+        self.assertIsNone(ingest.make_job("Summer 2027 Sales Intern", job.company, job.location, URL, JD))
+        records = [(job.title, job.company, job.location, URL + "?utm_source=a", JD)] * 3
+        with patch.object(ingest, "records", return_value=records):
+            selected, errors = ingest.ingest([{}], {}, 5)
+            self.assertEqual((selected, errors), ([job], 0))
+            selected, errors = ingest.ingest(
+                [{}], {job.job_hash: {"url_hash": job.url_hash, "status": "draft_ready"}}, 5
+            )
+            self.assertEqual((selected, errors), ([], 0))
+
+    def test_feed_adapters(self):
+        fixtures = [
+            ({"type": "greenhouse", "board": "example", "company": "Example"},
+             {"jobs": [{"title": "Intern", "location": {"name": "NYC"},
+                        "absolute_url": URL, "content": JD}]}),
+            ({"type": "lever", "board": "example", "company": "Example"},
+             [{"text": "Intern", "categories": {"location": "NYC"}, "applyUrl": URL}]),
+            ({"type": "ashby", "board": "example", "company": "Example"},
+             {"jobs": [{"title": "Intern", "location": "NYC", "applyUrl": URL}]}),
+            ({"type": "curated", "url": URL},
+             [{"title": "Intern", "location": "NYC", "company": "Example", "apply_url": URL}]),
+        ]
+        for feed, payload in fixtures:
+            with self.subTest(feed=feed["type"]), patch.object(ingest.requests, "get") as get:
+                get.return_value.json.return_value = payload
+                self.assertEqual(list(ingest.records(feed))[0][:4], ("Intern", "Example", "NYC", URL))
+        with patch.object(ingest.requests, "get") as get:
+            get.return_value.content = (
+                b"<rss><channel><item><title>Intern</title><link>https://example.test/apply</link>"
+                b"</item></channel></rss>"
+            )
+            feed = {"type": "rss", "url": URL, "company": "Example", "location": "NYC"}
+            self.assertEqual(list(ingest.records(feed))[0][:4], ("Intern", "Example", "NYC", URL))
+
+    def test_grounding_and_pdf(self):
+        markdown = apply_patch(BASE, VALID_PATCH, FACTS)
+        self.assertTrue(markdown.endswith("- Analyzed a dataset\n- Built a command-line tool in Python\n"))
+        invented = {"operations": [
+            {"op": "replace", "line": 2, "fact_id": "python", "text": "Led a team of 100"},
+        ]}
+        with self.assertRaises(ValueError):
+            apply_patch(BASE, invented, FACTS)
+        render_pdf(markdown, self.directory / "resume.pdf")
+        self.assertTrue((self.directory / "resume.pdf").read_bytes().startswith(b"%PDF-"))
+
+    def test_zero_new_jobs_and_call_cap(self):
+        args = argparse.Namespace(ingest_only=False, no_sync=True)
+        with patch.object(orchestrator, "ingest", return_value=([], 0)), \
+                patch.object(orchestrator, "Tailor") as factory:
+            summary = orchestrator.run(args, self.directory / "state.json")
+            factory.assert_not_called()
+            self.assertEqual(summary["llm_calls"], 0)
+        client = Mock()
+        client.chat.completions.create.return_value.choices = [
+            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=json.dumps(VALID_PATCH)))
+        ]
+        with patch("openai.OpenAI", return_value=client) as factory:
+            worker = Tailor(BASE, FACTS, "sample skill", 1)
+            self.assertEqual(worker.run(sample()), VALID_PATCH)
+            self.assertEqual(worker.run(sample()), {"operations": []})
+            factory.assert_called_once_with(max_retries=0, timeout=30)
+            client.chat.completions.create.assert_called_once()
+            messages = client.chat.completions.create.call_args.kwargs["messages"]
+            self.assertIn("sample skill", messages[0]["content"])
+            self.assertEqual(json.loads(messages[1]["content"])["job_description"], "Python")
+
+    def test_sync_oauth_service_account_and_fallback(self):
+        target = self.directory / "resume.md"
+        for credential in ("GOOGLE_OAUTH_TOKEN_JSON", "GOOGLE_SERVICE_ACCOUNT_JSON"):
+            with self.subTest(credential=credential), patch.dict(os.environ, {
+                "GOOGLE_DOC_ID": "sample", credential: "{}",
+            }), patch("google.oauth2.credentials.Credentials.from_authorized_user_info"), \
+                    patch("google.oauth2.service_account.Credentials.from_service_account_info"), \
+                    patch("google.auth.transport.requests.AuthorizedSession") as session:
+                response = session.return_value.__enter__.return_value.get.return_value
+                response.content = BASE.encode()
+                self.assertEqual(sync_docs.sync_docs(target), target)
+                self.assertEqual(target.read_text(), BASE)
+        with patch.dict(os.environ, {"GOOGLE_DOC_ID": "sample"}):
+            self.assertEqual(sync_docs.sync_docs(target), target)
+            self.assertEqual(target.read_text(), BASE)
+
+    def test_guard_and_profile_checks(self):
+        check_inputs(BASE, FACTS, PROFILE)
+        for fields in ({"start_date": "2027-02-30"},
+                       {"work_authorized_us": "No", "requires_sponsorship_now": "No"}):
+            with self.assertRaises(ValueError):
+                check_inputs(BASE, FACTS, {**PROFILE, "fields": fields})
+        with patch.dict(os.environ, {"DRY_RUN_SUBMIT": "false"}):
+            with self.assertRaises(ValueError):
+                form_fill.form_fill(sample(), PROFILE, self.directory)
+
+    def test_role_templates_share_call_budget(self):
+        quant_job = ingest.make_job("Summer 2027 Quant Research Intern", "Example",
+                                   "Boston, MA", URL + "/quant", JD)
+        adjacent = ingest.make_job("Summer 2027 Systematic Trading Intern", "Example",
+                                   "Boston, MA", URL + "/trading", JD)
+        self.assertTrue(quant_job.is_quant)
+        self.assertTrue(adjacent.is_quant)
+        self.assertFalse(sample().is_quant)
+        args = argparse.Namespace(ingest_only=False, no_sync=True)
+        resume_dir = self.directory / "resume"
+        resume_dir.mkdir()
+        software = resume_dir / "base_resume.md"
+        quant = resume_dir / "quant_resume.local.md"
+        software.write_text(BASE)
+        quant.write_text(BASE.replace("Analyzed a dataset", "Backtested a strategy"))
+        used = []
+
+        def model_run(worker, job):
+            used.append((worker.base, worker.remaining))
+            if worker.remaining:
+                worker.remaining -= 1
+            return {"operations": []}
+
+        with patch.object(orchestrator, "ROOT", self.directory), \
+                patch.object(orchestrator, "private_path", return_value=software), \
+                patch.object(orchestrator, "input_json", side_effect=[[{}], FACTS, {"fields": {}, "portals": {}}]), \
+                patch.object(orchestrator, "ingest", return_value=([sample(), quant_job], 0)), \
+                patch.dict(os.environ, {"MAX_LLM_CALLS_PER_RUN": "1", "RESUME_TAILOR_SKILL": "test"}), \
+                patch.object(Tailor, "run", model_run):
+            summary = orchestrator.run(args, self.directory / "state.json")
+        self.assertEqual(used, [(software.read_text(), 1), (quant.read_text(), 0)])
+        self.assertEqual(summary["llm_calls"], 1)
+
+    def test_browser_pipeline_and_notification(self):
+        html = """<script>document.body.replaceChildren()</script>
+        <form action="https://example.test/submit" method="post">
+          <label>First name <input id="first" required></label>
+          <label>Resume <input type="file" id="resume" required></label>
+          <button type="submit">Submit</button>
+        </form>"""
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "text/html"
+        response._content = html.encode()
+        job = sample()
+        state = self.directory / "seen_jobs.json"
+        args = argparse.Namespace(ingest_only=False, no_sync=True)
+        base = self.directory / "base.md"
+        base.write_text(BASE)
+        with patch.object(orchestrator, "ROOT", self.directory), \
+                patch.object(orchestrator, "private_path", return_value=base), \
+                patch.object(orchestrator, "input_json", side_effect=[[{}], FACTS, PROFILE]), \
+                patch.object(orchestrator, "ingest", return_value=([job], 0)), \
+                patch.object(Tailor, "run", return_value=VALID_PATCH), \
+                patch.object(form_fill.requests, "get", return_value=response) as get:
+            summary = orchestrator.run(args, state)
+        get.assert_called_once_with(URL, timeout=15, allow_redirects=False)
+        self.assertTrue(summary["jobs"][0].get("draft_ready"), summary)
+        self.assertFalse(summary["jobs"][0]["submitted"])
+        output = self.directory / "artifacts" / job.job_hash
+        self.assertTrue((output / "draft.png").read_bytes().startswith(b"\x89PNG"))
+        self.assertEqual(json.loads(state.read_text())[job.job_hash]["status"], "draft_ready")
+        with patch.dict(os.environ, {"NOTIFY_WEBHOOK_URL": "https://example.test/hook"}), \
+                patch.object(notify.requests, "post") as post:
+            post.return_value.status_code = 204
+            notify.notify(summary)
+            post.assert_called_once_with("https://example.test/hook", json=summary,
+                                         timeout=10, allow_redirects=False)
+        result = {"draft_ready": True, "submitted": True, "portal_url": URL,
+                  "screenshot": "draft.png", "reason": "review_required"}
+        with self.assertRaises(Exception):
+            verify(job, BASE, FACTS, VALID_PATCH, apply_patch(BASE, VALID_PATCH, FACTS), result, output)
