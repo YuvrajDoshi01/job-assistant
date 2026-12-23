@@ -12,3 +12,15 @@ Run `DRY_RUN_SUBMIT=true python src/orchestrator.py`. Use `--ingest-only` for an
 Actions runs on the default branch every 15 minutes and supports manual dispatch. Open the run summary for clickable application URLs and download `matched-jobs` for the full list. The workflow uses links-only mode when no resume secrets or Google Doc are configured. Resume and screenshot artifacts are uploaded on private repositories only. Configure repository variables and secrets using the names in the workflow. Deduplication uses local JSON or the Actions cache. If the cache is evicted, listings can reappear. To retry a manually skipped listing after configuring its portal, remove its hash entry from local state or reset the Actions cache.
 
 Run the fixture suite with `PYTHONPATH=src python -m unittest discover -s tests -v` after installing Chromium.
+
+For a persistent record of manual applications, download the `matched-jobs`
+artifact from an Actions run and import it locally:
+
+```sh
+python src/job_tracker.py ~/Downloads/matched-jobs.zip
+```
+
+The importer also accepts extracted `matched-jobs.json` files and multiple
+reports in one command. In `JOB_TRACKER.local.md`, change a job's checkbox from
+`[ ]` to `[x]` after applying. Keep checked rows in the file so future imports
+retain their status. The checklist is excluded from Git.

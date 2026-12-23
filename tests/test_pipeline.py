@@ -11,6 +11,7 @@ import requests
 
 import form_fill
 import ingest
+import job_tracker
 import notify
 import orchestrator
 import sync_docs
@@ -131,6 +132,25 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(summary_file.read_text().count("[Open application]"), 7)
         report = json.loads((self.directory / "artifacts/matched-jobs.json").read_text())
         self.assertEqual(len(report), 7)
+
+    def test_tracker_keeps_applied_links_and_imports_actions_zip(self):
+        from zipfile import ZipFile
+
+        path = self.directory / "matched-jobs.zip"
+        listing = {"company": "Example", "title": "Software Engineer Intern",
+                   "location": "Boston, MA", "url": URL + "?utm_source=one"}
+        with ZipFile(path, "w") as archive:
+            archive.writestr("matched-jobs.json", json.dumps([listing]))
+        first, added = job_tracker.merge("", job_tracker.load_listings(path))
+        self.assertEqual(added, 1)
+        applied = first.replace("- [ ] ", "- [x] ", 1)
+        same = {**listing, "url": URL + "?utm_source=two"}
+        different = {**listing, "title": "Quant Intern", "url": URL + "/quant"}
+        refreshed, added = job_tracker.merge(applied, [same, different, different])
+        self.assertEqual(added, 1)
+        self.assertEqual(refreshed.count("- [x] "), 1)
+        self.assertEqual(refreshed.count("- [ ] "), 1)
+        self.assertIn("[Apply](" + URL + ")", refreshed)
 
     def test_grounding_and_pdf(self):
         markdown = apply_patch(BASE, VALID_PATCH, FACTS)
