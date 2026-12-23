@@ -16,6 +16,10 @@ from tailor import Tailor, apply_patch, render_pdf
 from verify import check_inputs, verify
 
 
+class ConfigurationError(ValueError):
+    pass
+
+
 class RunTimeout(BaseException):
     pass
 
@@ -25,7 +29,15 @@ def timed_out(signum, frame):
 
 
 def input_json(env, relative):
-    return json.loads(os.environ[env]) if os.environ.get(env) else read(private_path(relative))
+    raw = os.environ.get(env)
+    source = env if raw else relative
+    try:
+        return json.loads(raw) if raw else read(private_path(relative))
+    except json.JSONDecodeError as error:
+        raise ConfigurationError(
+            f"{source} contains invalid JSON at line {error.lineno}, column {error.colno}. "
+            "Use the complete JSON contents without Markdown code fences."
+        ) from None
 
 
 def report_matches(jobs):
@@ -51,7 +63,13 @@ def report_matches(jobs):
 def run(args, state_path):
     jobs_cap = cap("MAX_NEW_JOBS_PER_RUN", 5)
     calls_cap = cap("MAX_LLM_CALLS_PER_RUN", 15)
-    seen = read(state_path) if state_path.exists() else {}
+    try:
+        seen = read(state_path) if state_path.exists() else {}
+    except json.JSONDecodeError as error:
+        raise ConfigurationError(
+            f"state/seen_jobs.json contains invalid JSON at line {error.lineno}, "
+            f"column {error.colno}."
+        ) from None
     feeds = input_json("JOB_ASSISTANT_FEEDS_JSON", "config/feeds.json")
     if os.environ.get("JOB_ASSISTANT_FEEDS_JSON"):
         feeds = read(ROOT / "config/feeds.json") + feeds
@@ -157,6 +175,9 @@ def main():
             if not args.ingest_only and (summary["matched"] or summary["feed_errors"]):
                 notify(summary)
             return int(bool(summary["feed_errors"] or any("error" in item for item in summary["jobs"])))
+    except ConfigurationError as error:
+        print(f"Run failed. {error}", file=sys.stderr)
+        return 1
     except (Exception, RunTimeout, KeyboardInterrupt) as error:
         print(f"Run failed ({type(error).__name__})", file=sys.stderr)
         return 1

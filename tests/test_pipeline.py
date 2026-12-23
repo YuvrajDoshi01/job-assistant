@@ -190,6 +190,13 @@ class PipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 form_fill.form_fill(sample(), PROFILE, self.directory)
 
+    def test_invalid_json_names_secret_without_exposing_value(self):
+        for key in ("MASTER_FACTS_JSON", "JOB_PROFILE_JSON"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "private-value"}):
+                with self.assertRaisesRegex(orchestrator.ConfigurationError, key) as caught:
+                    orchestrator.input_json(key, "unused.json")
+                self.assertNotIn("private-value", str(caught.exception))
+
     def test_role_templates_share_call_budget(self):
         quant_job = ingest.make_job("Summer 2027 Quant Research Intern", "Example",
                                    "Boston, MA", URL + "/quant", JD)
