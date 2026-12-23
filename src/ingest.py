@@ -1,4 +1,7 @@
+import csv
 import hashlib
+from datetime import datetime, timezone
+import os
 from html import unescape
 import re
 from dataclasses import dataclass
@@ -13,6 +16,8 @@ ENDPOINTS = {
     "lever": "https://api.lever.co/v0/postings/{}?mode=json",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{}",
 }
+GREENHOUSE_BATCH_SIZE = 64
+US_CITIES = re.compile(r"\b(?:NYC|New York City|San Francisco|Seattle|Chicago|Boston)\b|^SF$", re.I)
 TRACKING = {"source", "ref", "referrer", "gh_src", "lever-source", "fbclid", "gclid"}
 STATES = (
     "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|"
@@ -37,7 +42,7 @@ CORE = re.compile(
 )
 ADJACENT = re.compile(
     r"\b(?:quant(?:itative)?|algorithmic trading|systematic trading|trading analyst|"
-    r"trading internship|trading intern|financial engineering|market microstructure)\b", re.I
+    r"trader|trading|financial engineering|market microstructure)\b", re.I
 )
 SECTION = re.compile(
     r"^(?:responsibilities|requirements|qualifications|what you(?:'ll| will) (?:do|bring)|"
@@ -112,7 +117,8 @@ def make_job(title, company, location, url, markup, *, us_remote=False, season="
     role = CORE.search(title)
     if not INTERN.search(title) or not (role or ADJACENT.search(title)):
         return None
-    if not (US.search(location) or US_STATE.search(location) or
+    if not (US.search(location) or US_STATE.search(location) or any(
+            US_CITIES.search(item.strip()) for item in location.split(";")) or
             (us_remote and location.strip().lower() in {"remote", "remote - us"})):
         return None
     if re.search(r"\b(?:summer[\s,-]+(?:of\s+)?20(?!27)\d\d|20(?!27)\d\d[\s,-]+summer)\b",
@@ -130,10 +136,27 @@ def make_job(title, company, location, url, markup, *, us_remote=False, season="
                digest(identity), digest(url))
 
 
+def greenhouse_boards(text, run_number):
+    boards = {}
+    for row in csv.DictReader(text.splitlines()):
+        if row["ats"] != "greenhouse" or not re.fullmatch(r"[A-Za-z0-9_-]+", row["slug"]):
+            continue
+        slug = row["slug"].lower()
+        boards[slug] = row["company_name"] or slug
+    ordered = sorted(boards)
+    if not ordered:
+        raise ValueError("Empty Greenhouse directory")
+    start = (run_number - 1) * GREENHOUSE_BATCH_SIZE
+    size = min(len(ordered), GREENHOUSE_BATCH_SIZE)
+    for offset in range(size):
+        slug = ordered[(start + offset) % len(ordered)]
+        yield {"type": "greenhouse", "company": boards[slug], "board": slug, "timeout": 5}
+
+
 def records(feed):
     kind = feed["type"]
     url = ENDPOINTS[kind].format(quote(feed["board"], safe="")) if kind in ENDPOINTS else feed["url"]
-    response = requests.get(url, timeout=15)
+    response = requests.get(url, timeout=feed.get("timeout", 15))
     response.raise_for_status()
     if kind == "rss":
         for item in ElementTree.fromstring(response.content).findall("./channel/item"):
@@ -142,7 +165,13 @@ def records(feed):
                    item.findtext("link", ""), item.findtext("description", ""))
         return
     payload = response.json()
-    if kind == "greenhouse":
+    if kind == "simplify":
+        for item in payload:
+            if (item.get("active") and item.get("is_visible") and
+                    feed["season"] in (item.get("terms") or [])):
+                yield (item["title"], item["company_name"], "; ".join(item["locations"]),
+                       item["url"], "")
+    elif kind == "greenhouse":
         for item in payload["jobs"]:
             yield item["title"], feed["company"], item["location"]["name"], item["absolute_url"], item.get("content", "")
     elif kind == "lever":
@@ -169,15 +198,36 @@ def ingest(feeds, seen, limit):
         return jobs, errors
     for feed in feeds:
         try:
-            for record in records(feed):
+            if feed.get("type") == "greenhouse_directory":
+                directory = requests.get(feed["url"], timeout=15)
+                directory.raise_for_status()
+                run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or
+                                 (datetime.now(timezone.utc).timestamp() // 900))
+                sources = greenhouse_boards(directory.text, run_number)
+            else:
+                sources = [feed]
+            for source in sources:
                 try:
-                    job = make_job(*record, us_remote=feed.get("us_remote", False),
-                                   season=feed.get("season", ""))
-                except (ValueError, TypeError, AttributeError):
+                    for record in records(source):
+                        try:
+                            job = make_job(*record, us_remote=source.get("us_remote", False),
+                                           season=source.get("season", ""))
+                        except (ValueError, TypeError, AttributeError):
+                            errors += 1
+                            continue
+                        if job:
+                            jobs.append(job)
+                except requests.HTTPError as error:
+                    if feed.get("type") != "greenhouse_directory":
+                        raise
+                    if error.response.status_code not in {404, 410}:
+                        errors += 1
+                    if error.response.status_code == 429:
+                        break
+                except requests.RequestException:
+                    if feed.get("type") != "greenhouse_directory":
+                        raise
                     errors += 1
-                    continue
-                if job:
-                    jobs.append(job)
         except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError):
             errors += 1
     selected = []
@@ -185,7 +235,7 @@ def ingest(feeds, seen, limit):
             if value["status"] in {"draft_ready", "skipped", "reviewed", "submitted"}}
     hashes = {key for key, value in seen.items()
               if value["status"] in {"draft_ready", "skipped", "reviewed", "submitted"}}
-    for job in sorted(jobs, key=lambda item: (item.priority, item.company.casefold(), item.title, item.url)):
+    for job in sorted(jobs, key=lambda item: (item.priority, item.company.casefold(), item.title, not item.description, item.url)):
         if job.url_hash in urls or job.job_hash in hashes:
             continue
         selected.append(job)

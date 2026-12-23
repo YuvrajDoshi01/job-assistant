@@ -58,7 +58,19 @@ jobs:
           if [ -n "$QUANT_BASE_RESUME" ]; then
             printf '%s\n' "$QUANT_BASE_RESUME" > resume/quant_resume.local.md
           fi
-          python src/orchestrator.py
+          if [ -n "$LOCAL_BASE_RESUME" ] || [ -n "$GOOGLE_DOC_ID" ] || [ -n "$QUANT_BASE_RESUME" ]; then
+            python src/orchestrator.py
+          else
+            python src/orchestrator.py --links-only
+          fi
+      - name: Upload matching job links
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matched-jobs
+          path: artifacts/matched-jobs.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Save deduplication state
         if: ${{ always() && hashFiles('state/seen_jobs.json') != '' }}
         uses: actions/cache/save@v4

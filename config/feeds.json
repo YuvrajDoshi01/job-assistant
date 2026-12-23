@@ -1,1 +1,11 @@
-[]
+[
+  {
+    "type": "simplify",
+    "url": "https://raw.githubusercontent.com/SimplifyJobs/Summer2027-Internships/dev/.github/scripts/listings.json",
+    "season": "Summer 2027"
+  },
+  {
+    "type": "greenhouse_directory",
+    "url": "https://raw.githubusercontent.com/storesignalhq/ats-job-boards/main/boards.csv"
+  }
+]

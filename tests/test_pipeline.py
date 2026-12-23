@@ -89,6 +89,49 @@ class PipelineTests(unittest.TestCase):
             feed = {"type": "rss", "url": URL, "company": "Example", "location": "NYC"}
             self.assertEqual(list(ingest.records(feed))[0][:4], ("Intern", "Example", "NYC", URL))
 
+    def test_board_directory_rotates_and_deduplicates(self):
+        csv_data = "ats,slug,company_name\n" + "\n".join(
+            f"greenhouse,board{i:02},Company {i}" for i in range(66)
+        )
+        csv_data += "\ngreenhouse,board00,Company 0\nlever,other,Other\n"
+        first = list(ingest.greenhouse_boards(csv_data, 1))
+        second = list(ingest.greenhouse_boards(csv_data, 2))
+        self.assertEqual(len(first), 64)
+        self.assertEqual([item["board"] for item in second[:3]], ["board64", "board65", "board00"])
+        self.assertEqual(len({item["board"] for item in first + second}), 66)
+
+    def test_curated_feed_uses_only_active_target_season(self):
+        item = {"title": "Software Engineer Intern", "company_name": "Example",
+                "locations": ["NYC", "London, UK"], "url": URL, "is_visible": True,
+                "active": True, "terms": ["Summer 2027"]}
+        with patch.object(ingest.requests, "get") as get:
+            get.return_value.json.return_value = [
+                item, {**item, "active": False}, {**item, "terms": ["Summer 2026"]},
+            ]
+            jobs, errors = ingest.ingest([{"type": "simplify", "season": "Summer 2027",
+                                           "url": URL}], {}, None)
+        self.assertEqual((len(jobs), errors), (1, 0))
+        self.assertEqual(jobs[0].url, URL)
+
+    def test_links_only_reports_all_matches_and_remembers_them(self):
+        fixture = [(f"Summer 2027 Software Engineering Intern {i}", f"Example {i}",
+                    "Boston, MA", URL + f"/{i}", JD) for i in range(7)]
+        summary_file = self.directory / "summary.md"
+        state = self.directory / "state.json"
+        args = argparse.Namespace(ingest_only=False, no_sync=True, links_only=True)
+        with patch.object(orchestrator, "ROOT", self.directory), \
+                patch.object(orchestrator, "input_json", return_value=[{}]), \
+                patch.object(ingest, "records", return_value=fixture), \
+                patch.object(orchestrator, "Tailor") as factory, \
+                patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}):
+            result = orchestrator.run(args, state)
+            repeat = orchestrator.run(args, state)
+        factory.assert_not_called()
+        self.assertEqual((result["matched"], result["llm_calls"], repeat["matched"]), (7, 0, 0))
+        self.assertEqual(summary_file.read_text().count("[Open application]"), 7)
+        report = json.loads((self.directory / "artifacts/matched-jobs.json").read_text())
+        self.assertEqual(len(report), 7)
+
     def test_grounding_and_pdf(self):
         markdown = apply_patch(BASE, VALID_PATCH, FACTS)
         self.assertTrue(markdown.endswith("- Analyzed a dataset\n- Built a command-line tool in Python\n"))

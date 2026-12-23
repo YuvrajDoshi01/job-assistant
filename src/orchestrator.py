@@ -1,6 +1,9 @@
 import argparse
 import fcntl
 import json
+import re
+from pathlib import Path
+from urllib.parse import quote
 import os
 import signal
 import sys
@@ -25,14 +28,51 @@ def input_json(env, relative):
     return json.loads(os.environ[env]) if os.environ.get(env) else read(private_path(relative))
 
 
+def report_matches(jobs):
+    listings = [{"company": job.company, "title": job.title, "location": job.location,
+                 "url": job.url} for job in jobs]
+    if listings:
+        write(ROOT / "artifacts/matched-jobs.json", dump(listings))
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as stream:
+            stream.write(f"## New matching jobs ({len(listings)})\n\n")
+            for listing in listings[:100]:
+                label = " · ".join(" ".join(listing[key].split())[:140]
+                                   for key in ("company", "title", "location"))
+                label = re.sub(r"([\\`*_{}\[\]()<>!#&])", r"\\\1", label)
+                url = quote(listing["url"], safe=":/?=&%+@,;~-")
+                stream.write(f"- {label} · [Open application]({url})\n")
+            if len(listings) > 100:
+                stream.write("\nDownload the matched-jobs artifact for the full list.\n")
+    return listings
+
+
 def run(args, state_path):
     jobs_cap = cap("MAX_NEW_JOBS_PER_RUN", 5)
     calls_cap = cap("MAX_LLM_CALLS_PER_RUN", 15)
     seen = read(state_path) if state_path.exists() else {}
     feeds = input_json("JOB_ASSISTANT_FEEDS_JSON", "config/feeds.json")
-    jobs, feed_errors = ingest(feeds, seen, jobs_cap)
+    if os.environ.get("JOB_ASSISTANT_FEEDS_JSON"):
+        feeds = read(ROOT / "config/feeds.json") + feeds
+    links_only = getattr(args, "links_only", False)
+    seen_for_ingest = seen
+    if links_only:
+        seen_for_ingest = {key: {**value, "status": "reviewed"} if value["status"] == "reported" else value
+                           for key, value in seen.items()}
+    jobs, feed_errors = ingest(feeds, seen_for_ingest, jobs_cap if args.ingest_only else None)
     summary = {"matched": len(jobs), "feed_errors": feed_errors, "llm_calls": 0, "jobs": []}
-    if args.ingest_only or not jobs:
+    if args.ingest_only:
+        return summary
+    if os.getenv("GITHUB_STEP_SUMMARY") or links_only:
+        summary["listings"] = report_matches(jobs)
+    if links_only:
+        for job in jobs:
+            seen[job.job_hash] = {"url_hash": job.url_hash, "status": "reported"}
+        if jobs:
+            write(state_path, dump(seen))
+        return summary
+    if not jobs:
         return summary
 
     quant_path = ROOT / "resume/quant_resume.local.md"
@@ -46,7 +86,7 @@ def run(args, state_path):
     remaining = calls_cap
     from form_fill import form_fill
 
-    for job in jobs:
+    for job in jobs[:jobs_cap]:
         directory = ROOT / "artifacts" / job.job_hash
         try:
             if job.is_quant and quant_path.is_file():
@@ -96,6 +136,7 @@ def run(args, state_path):
 def main():
     parser = argparse.ArgumentParser(description="Prepare Summer 2027 job application drafts")
     parser.add_argument("--ingest-only", action="store_true", help="Count new eligible postings")
+    parser.add_argument("--links-only", action="store_true", help="Report application links without drafting")
     parser.add_argument("--no-sync", action="store_true", help="Use the local base resume")
     args = parser.parse_args()
     state = ROOT / "state/seen_jobs.json"
@@ -110,7 +151,8 @@ def main():
         with state.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             summary = run(args, state)
-            print(dump({**summary, "jobs": len(summary["jobs"]),
+            counts = {key: value for key, value in summary.items() if key not in {"jobs", "listings"}}
+            print(dump({**counts, "jobs": len(summary["jobs"]),
                         "job_errors": sum("error" in item for item in summary["jobs"])}))
             if not args.ingest_only and (summary["matched"] or summary["feed_errors"]):
                 notify(summary)
