@@ -30,3 +30,23 @@ retain their status. The checklist is excluded from Git.
 The Actions summary and tracker sort by the source-reported posting date, newest first. Listings with no posting date are shown last.
 
 On the private repository, discovery compares each scan with the GitHub tracker and only reports previously untracked jobs posted after the initial tracker’s newest posting timestamp (December 23, 2026 at 16:08:16 UTC). The cutoff stays fixed so boards visited later in the rotation can still contribute qualifying listings. Listings without a posting timestamp are excluded from these incremental updates.
+
+## Always-on fallback scheduler
+
+The Worker in `scheduler/` checks GitHub at :12, :27, :42, and :57 UTC.
+It dispatches the same workflow when no run has been recorded for that
+15-minute slot. Dispatches appear as `workflow_dispatch` in GitHub Actions.
+
+Create a fine-grained GitHub token limited to `job-assistant` with **Actions:
+Read and write**. Use a terminal signed in to Cloudflare and, from the project
+root, run:
+
+```sh
+cd scheduler
+npx wrangler login
+npx wrangler deploy
+npx wrangler secret put GITHUB_WORKFLOW_TOKEN
+```
+
+Paste the token only when Wrangler prompts for the secret. Check the Worker's
+Cron Events or Logs and GitHub Actions after the next slot.
