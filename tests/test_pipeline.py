@@ -152,6 +152,26 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(refreshed.count("- [ ] "), 1)
         self.assertIn("[Apply](" + URL + ")", refreshed)
 
+    def test_listing_order_uses_posted_date_with_undated_last(self):
+        records = [
+            ("Summer 2027 Software Intern", "Aardvark", "Boston, MA", URL + "/a", JD, "2026-04-01"),
+            ("Summer 2027 Software Engineer Intern", "Zebra", "Boston, MA", URL + "/z", JD, "2026-05-01"),
+            ("Summer 2027 Quant Research Intern", "Beta", "Boston, MA", URL + "/b", JD, None),
+        ]
+        records[0] = (records[0][0].replace("Software Intern", "Software Engineer Intern"),
+                      *records[0][1:])
+        with patch.object(ingest, "records", return_value=records):
+            jobs, errors = ingest.ingest([{}], {}, None)
+        self.assertEqual([job.company for job in jobs], ["Zebra", "Aardvark", "Beta"])
+        self.assertEqual(errors, 0)
+        rows = [{"company": job.company, "title": job.title, "location": job.location,
+                 "url": job.url, "posted_at": job.posted_at} for job in reversed(jobs)]
+        tracker, _ = job_tracker.merge("", rows[:2])
+        tracker, _ = job_tracker.merge(tracker.replace("- [ ] ", "- [x] ", 1), rows[2:])
+        self.assertLess(tracker.index("Zebra"), tracker.index("Aardvark"))
+        self.assertLess(tracker.index("Aardvark"), tracker.index("Beta"))
+        self.assertIn("- [x] 2026-04-01", tracker)
+
     def test_grounding_and_pdf(self):
         markdown = apply_patch(BASE, VALID_PATCH, FACTS)
         self.assertTrue(markdown.endswith("- Analyzed a dataset\n- Built a command-line tool in Python\n"))

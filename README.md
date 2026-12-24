@@ -13,7 +13,9 @@ Actions runs on the default branch every 15 minutes and supports manual dispatch
 
 Run the fixture suite with `PYTHONPATH=src python -m unittest discover -s tests -v` after installing Chromium.
 
-For a persistent record of manual applications, download the `matched-jobs`
+On the private repository, the workflow updates the [GitHub job tracker](https://github.com/YuvrajDoshi01/job-assistant/blob/job-tracker/JOB_TRACKER.md). Edit that file on the `job-tracker` branch and change a job’s checkbox from `[ ]` to `[x]` when you apply. Keep the row in place for future deduplication.
+
+For a local record of manual applications, download the `matched-jobs`
 artifact from an Actions run and import it locally:
 
 ```sh
@@ -24,3 +26,5 @@ The importer also accepts extracted `matched-jobs.json` files and multiple
 reports in one command. In `JOB_TRACKER.local.md`, change a job's checkbox from
 `[ ]` to `[x]` after applying. Keep checked rows in the file so future imports
 retain their status. The checklist is excluded from Git.
+
+The Actions summary and tracker sort by the source-reported posting date, newest first. Listings with no posting date are shown last.

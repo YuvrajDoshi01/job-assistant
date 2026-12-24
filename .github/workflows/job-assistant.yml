@@ -16,6 +16,8 @@ jobs:
   draft:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      tracker_artifact: ${{ steps.tracker-input.outputs.artifact-id }}
     env:
       DRY_RUN_SUBMIT: "true"
       MAX_NEW_JOBS_PER_RUN: "5"
@@ -51,6 +53,8 @@ jobs:
           key: seen-jobs-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: seen-jobs-v1-
       - name: Prepare drafts
+        env:
+          JOB_TRACKER_ENABLED: ${{ github.event.repository.private }}
         run: |
           if [ -n "$LOCAL_BASE_RESUME" ]; then
             printf '%s\n' "$LOCAL_BASE_RESUME" > resume/base_resume.local.md
@@ -63,6 +67,14 @@ jobs:
           else
             python src/orchestrator.py --links-only
           fi
+      - name: Upload tracker input
+        id: tracker-input
+        if: ${{ always() && github.event.repository.private && hashFiles('artifacts/tracker-input.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracker-input-${{ github.run_attempt }}
+          path: artifacts/tracker-input.json
+          retention-days: 1
       - name: Upload matching job links
         if: always()
         uses: actions/upload-artifact@v4
@@ -89,3 +101,26 @@ jobs:
             artifacts/**/draft.json
           if-no-files-found: ignore
           retention-days: 7
+
+  tracker:
+    needs: draft
+    if: ${{ always() && github.event.repository.private && needs.draft.outputs.tracker_artifact != '' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: tracker-input-${{ github.run_attempt }}
+          path: tracker-input
+      - name: Update the job-tracker branch
+        run: |
+          python -m pip install -r requirements.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python src/job_tracker.py --publish tracker-input/tracker-input.json

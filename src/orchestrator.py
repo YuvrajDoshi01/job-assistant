@@ -9,7 +9,7 @@ import signal
 import sys
 
 from common import ROOT, cap, dump, private_path, read, require_dry_run, write
-from ingest import ingest
+from ingest import ingest, select_new
 from notify import notify
 from sync_docs import sync_docs
 from tailor import Tailor, apply_patch, render_pdf
@@ -42,7 +42,7 @@ def input_json(env, relative):
 
 def report_matches(jobs):
     listings = [{"company": job.company, "title": job.title, "location": job.location,
-                 "url": job.url} for job in jobs]
+                 "url": job.url, "posted_at": job.posted_at} for job in jobs]
     if listings:
         write(ROOT / "artifacts/matched-jobs.json", dump(listings))
     summary_path = os.getenv("GITHUB_STEP_SUMMARY")
@@ -54,7 +54,8 @@ def report_matches(jobs):
                                    for key in ("company", "title", "location"))
                 label = re.sub(r"([\\`*_{}\[\]()<>!#&])", r"\\\1", label)
                 url = quote(listing["url"], safe=":/?=&%+@,;~-")
-                stream.write(f"- {label} · [Open application]({url})\n")
+                posted = listing["posted_at"][:10] if listing["posted_at"] else "Posting date unavailable"
+                stream.write(f"- {posted} · {label} · [Open application]({url})\n")
             if len(listings) > 100:
                 stream.write("\nDownload the matched-jobs artifact for the full list.\n")
     return listings
@@ -78,7 +79,14 @@ def run(args, state_path):
     if links_only:
         seen_for_ingest = {key: {**value, "status": "reviewed"} if value["status"] == "reported" else value
                            for key, value in seen.items()}
-    jobs, feed_errors = ingest(feeds, seen_for_ingest, jobs_cap if args.ingest_only else None)
+    if os.environ.get("JOB_TRACKER_ENABLED") == "true" and not args.ingest_only:
+        scanned, feed_errors = ingest(feeds, {}, None)
+        tracker_input = [{"company": job.company, "title": job.title, "location": job.location,
+                          "url": job.url, "posted_at": job.posted_at} for job in scanned]
+        write(ROOT / "artifacts/tracker-input.json", dump(tracker_input))
+        jobs = select_new(scanned, seen_for_ingest, None)
+    else:
+        jobs, feed_errors = ingest(feeds, seen_for_ingest, jobs_cap if args.ingest_only else None)
     summary = {"matched": len(jobs), "feed_errors": feed_errors, "llm_calls": 0, "jobs": []}
     if args.ingest_only:
         return summary
@@ -104,7 +112,7 @@ def run(args, state_path):
     remaining = calls_cap
     from form_fill import form_fill
 
-    for job in jobs[:jobs_cap]:
+    for job in sorted(jobs, key=lambda item: item.priority)[:jobs_cap]:
         directory = ROOT / "artifacts" / job.job_hash
         try:
             if job.is_quant and quant_path.is_file():

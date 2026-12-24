@@ -1,12 +1,14 @@
 import argparse
 import json
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZipFile
 
 from common import ROOT, read, write
-from ingest import canonical_url, digest
+from ingest import canonical_url, digest, posting_date
 
 TRACKER = ROOT / "JOB_TRACKER.local.md"
 HEADER = """# Job tracker
@@ -16,6 +18,7 @@ applying. Keep checked rows in this file to preserve your application history.
 
 ## Listings
 """
+POSTED = re.compile(r"<!-- posted:([^>]+) -->")
 IDENTITY = re.compile(r"<!-- job:([a-f0-9]{64}) url:([a-f0-9]{64}) -->")
 
 
@@ -37,7 +40,11 @@ def merge(current, listings):
         label = " · ".join(parts)
         label = re.sub(r'([\\*_{}\[\]()<>!#&])', r'\\\1', label)
         target = quote(url, safe=":/?=&%+@,;~-")
-        lines.append(f"- [ ] {label} · [Apply]({target}) <!-- job:{job_id} url:{url_id} -->")
+        posted = posting_date(listing.get("posted_at"))
+        display_date = posted[:10] if posted else "Posting date unavailable"
+        date_marker = f" <!-- posted:{posted} -->" if posted else ""
+        lines.append(f"- [ ] {display_date} · {label} · [Apply]({target}) "
+                     f"<!-- job:{job_id} url:{url_id} -->{date_marker}")
         known_jobs.add(job_id)
         known_urls.add(url_id)
 
@@ -47,8 +54,12 @@ def merge(current, listings):
     prefix, heading, previous = current.partition("## Listings\n")
     if not heading:
         raise ValueError("Tracker heading is missing")
-    updated = prefix + heading + "\n" + "\n".join(lines) + "\n" + previous.lstrip("\n")
-    return updated, len(lines)
+    rows = previous.strip("\n").splitlines() if previous.strip("\n") else []
+    added = len(lines)
+    lines.extend(rows)
+    lines.sort(key=lambda line: match[1] if (match := POSTED.search(line)) else "", reverse=True)
+    updated = prefix + heading + "\n" + "\n".join(lines) + "\n"
+    return updated, added
 
 
 def load_listings(path):
@@ -63,12 +74,53 @@ def load_listings(path):
     return listings
 
 
+def git(*args, cwd=ROOT, check=True, input=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                          check=check, input=input, timeout=45)
+
+
+def publish(listings):
+    ref = "refs/heads/job-tracker"
+    for _ in range(3):
+        remote = git("ls-remote", "--exit-code", "origin", ref, check=False)
+        if remote.returncode == 0:
+            git("fetch", "--no-tags", "origin", ref)
+            base = "FETCH_HEAD"
+        elif remote.returncode == 2:
+            tree = git("mktree", input="").stdout.strip()
+            base = git("commit-tree", tree, "-m", "Initialize job tracker history").stdout.strip()
+        else:
+            raise RuntimeError("Could not read the job tracker branch")
+
+        with tempfile.TemporaryDirectory(prefix="job-tracker-") as temporary:
+            worktree = Path(temporary) / "branch"
+            git("worktree", "add", "--detach", str(worktree), base)
+            try:
+                path = worktree / "JOB_TRACKER.md"
+                current = path.read_text(encoding="utf-8") if path.exists() else ""
+                updated, added = merge(current, listings)
+                if updated == current:
+                    return 0
+                write(path, updated)
+                git("add", path.name, cwd=worktree)
+                git("commit", "-m", "Update application checklist", cwd=worktree)
+                if git("push", "origin", f"HEAD:{ref}", cwd=worktree, check=False).returncode == 0:
+                    return added
+            finally:
+                git("worktree", "remove", "--force", str(worktree))
+    raise RuntimeError("Could not update the job tracker branch after three attempts")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Import application links into your local checklist")
     parser.add_argument("reports", type=Path, nargs="+", help="matched-jobs ZIP or extracted JSON")
+    parser.add_argument("--publish", action="store_true", help="Update the job-tracker branch")
     args = parser.parse_args()
-    current = TRACKER.read_text(encoding="utf-8") if TRACKER.exists() else ""
     listings = [item for report in args.reports for item in load_listings(report)]
+    if args.publish:
+        print(f"Added {publish(listings)} new links to the GitHub tracker")
+        return
+    current = TRACKER.read_text(encoding="utf-8") if TRACKER.exists() else ""
     updated, added = merge(current, listings)
     if updated != current:
         write(TRACKER, updated)

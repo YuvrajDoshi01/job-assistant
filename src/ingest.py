@@ -1,6 +1,7 @@
 import csv
 import hashlib
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import os
 from html import unescape
 import re
@@ -66,6 +67,7 @@ class Job:
     priority: int
     job_hash: str
     url_hash: str
+    posted_at: str | None = None
 
     @property
     def is_quant(self):
@@ -113,7 +115,26 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def make_job(title, company, location, url, markup, *, us_remote=False, season=""):
+def posting_date(value):
+    if not value or not isinstance(value, (int, float, str)) or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            timestamp = value / 1000 if value > 100_000_000_000 else value
+            date = datetime.fromtimestamp(timestamp, timezone.utc)
+        else:
+            try:
+                date = datetime.fromisoformat(value)
+            except ValueError:
+                date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return date.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (ValueError, OverflowError, TypeError, OSError):
+        return None
+
+
+def make_job(title, company, location, url, markup, posted_at=None, *, us_remote=False, season=""):
     role = CORE.search(title)
     if not INTERN.search(title) or not (role or ADJACENT.search(title)):
         return None
@@ -133,7 +154,7 @@ def make_job(title, company, location, url, markup, *, us_remote=False, season="
         for value in (company, identity_title, location)
     )
     return Job(title, company, location, url, compact(markup), 0 if role else 1,
-               digest(identity), digest(url))
+               digest(identity), digest(url), posting_date(posted_at))
 
 
 def greenhouse_boards(text, run_number):
@@ -162,7 +183,7 @@ def records(feed):
         for item in ElementTree.fromstring(response.content).findall("./channel/item"):
             yield (item.findtext("title", ""), item.findtext("company", feed.get("company", "")),
                    item.findtext("location", feed.get("location", "")),
-                   item.findtext("link", ""), item.findtext("description", ""))
+                   item.findtext("link", ""), item.findtext("description", ""), item.findtext("pubDate"))
         return
     payload = response.json()
     if kind == "simplify":
@@ -170,24 +191,24 @@ def records(feed):
             if (item.get("active") and item.get("is_visible") and
                     feed["season"] in (item.get("terms") or [])):
                 yield (item["title"], item["company_name"], "; ".join(item["locations"]),
-                       item["url"], "")
+                       item["url"], "", item.get("date_posted"))
     elif kind == "greenhouse":
         for item in payload["jobs"]:
-            yield item["title"], feed["company"], item["location"]["name"], item["absolute_url"], item.get("content", "")
+            yield item["title"], feed["company"], item["location"]["name"], item["absolute_url"], item.get("content", ""), item.get("first_published")
     elif kind == "lever":
         for item in payload:
             jd = item.get("description", "") + "".join(
                 "<h3>" + section["text"] + "</h3>" + section["content"]
                 for section in item.get("lists", []) if section.get("text")
             )
-            yield item["text"], feed["company"], item["categories"].get("location", ""), item["applyUrl"], jd
+            yield item["text"], feed["company"], item["categories"].get("location", ""), item["applyUrl"], jd, item.get("publishedAt")
     elif kind == "ashby":
         for item in payload["jobs"]:
             if item.get("isListed", True):
-                yield item["title"], feed["company"], item["location"], item["applyUrl"], item.get("descriptionHtml", "")
+                yield item["title"], feed["company"], item["location"], item["applyUrl"], item.get("descriptionHtml", ""), item.get("publishedAt")
     elif kind == "curated":
         for item in payload:
-            yield item["title"], item["company"], item["location"], item["apply_url"], item.get("description", "")
+            yield item["title"], item["company"], item["location"], item["apply_url"], item.get("description", ""), item.get("posted_at")
     else:
         raise ValueError("Unknown feed type")
 
@@ -230,12 +251,20 @@ def ingest(feeds, seen, limit):
                     errors += 1
         except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError):
             errors += 1
+    return select_new(jobs, seen, limit), errors
+
+
+def select_new(jobs, seen, limit):
+    if limit == 0:
+        return []
     selected = []
     urls = {value["url_hash"] for value in seen.values()
             if value["status"] in {"draft_ready", "skipped", "reviewed", "submitted"}}
     hashes = {key for key, value in seen.items()
               if value["status"] in {"draft_ready", "skipped", "reviewed", "submitted"}}
-    for job in sorted(jobs, key=lambda item: (item.priority, item.company.casefold(), item.title, not item.description, item.url)):
+    candidates = sorted(jobs, key=lambda item: (not item.description, item.company.casefold(), item.title, item.url))
+    candidates.sort(key=lambda item: item.posted_at or "", reverse=True)
+    for job in candidates:
         if job.url_hash in urls or job.job_hash in hashes:
             continue
         selected.append(job)
@@ -243,4 +272,4 @@ def ingest(feeds, seen, limit):
         hashes.add(job.job_hash)
         if len(selected) == limit:
             break
-    return selected, errors
+    return selected
