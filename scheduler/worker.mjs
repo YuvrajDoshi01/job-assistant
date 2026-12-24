@@ -13,7 +13,7 @@ export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) 
     "User-Agent": "job-assistant-cron",
   };
   const runs = await fetchRun(`${workflow}/runs?branch=main&per_page=1`, {
-    headers, redirect: "error",
+    headers, redirect: "manual",
   });
   if (!runs.ok) throw new Error(`GitHub run history returned HTTP ${runs.status}`);
 
@@ -25,7 +25,7 @@ export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) 
   const dispatch = await fetchRun(`${workflow}/dispatches`, {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
-    redirect: "error",
+    redirect: "manual",
     body: JSON.stringify({ ref: "main" }),
   });
   if (!dispatch.ok) throw new Error(`GitHub dispatch returned HTTP ${dispatch.status}`);
