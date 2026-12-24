@@ -15,6 +15,7 @@ import job_tracker
 import notify
 import orchestrator
 import sync_docs
+import sync_sheets
 from tailor import Tailor, apply_patch, render_pdf
 from verify import check_inputs, verify
 
@@ -198,6 +199,27 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(output["listings"][0]["url"], recent.url)
         inbox = json.loads((self.directory / "artifacts/tracker-input.json").read_text())
         self.assertEqual([row["url"] for row in inbox], [recent.url])
+
+    def test_sheets_append_skips_existing_jobs_and_preserves_edits(self):
+        from unittest.mock import Mock
+
+        listing = {"company": "Example", "title": "Software Engineer Intern",
+                   "location": "Boston, MA", "url": URL, "posted_at": "2027-01-01"}
+        second = {**listing, "url": URL + "/quant", "title": "Quant Research Intern"}
+        markdown, _ = job_tracker.merge("", [listing, second])
+        markdown = markdown.replace("- [ ] ", "- [x] ", 1)
+        rows = sync_sheets.tracker_rows(markdown)
+        self.assertEqual(rows[0][5], "Applied")
+        existing = [*rows[0][:5], "Interviewing", "Keep this note"]
+        session = Mock()
+        session.get.return_value.json.return_value = {"values": [sync_sheets.HEADERS, existing]}
+        self.assertEqual(sync_sheets.append_missing(session, "sheet_test", rows), 1)
+        self.assertEqual(session.post.call_args.kwargs["json"]["values"], rows[1:])
+        self.assertEqual(session.post.call_args.kwargs["params"]["valueInputOption"], "RAW")
+        session.reset_mock()
+        session.get.return_value.json.return_value = {"values": [sync_sheets.HEADERS, existing, rows[1]]}
+        self.assertEqual(sync_sheets.append_missing(session, "sheet_test", rows), 0)
+        session.post.assert_not_called()
 
     def test_grounding_and_pdf(self):
         markdown = apply_patch(BASE, VALID_PATCH, FACTS)

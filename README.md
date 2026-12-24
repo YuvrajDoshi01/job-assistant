@@ -50,3 +50,18 @@ npx wrangler secret put GITHUB_WORKFLOW_TOKEN
 
 Paste the token only when Wrangler prompts for the secret. Check the Worker's
 Cron Events or Logs and GitHub Actions after the next slot.
+
+## Google Sheets
+
+To mirror jobs into Google Sheets, enable the Google Sheets API for a Google
+Cloud service account and share your spreadsheet with the service account's
+email as an Editor. Use a tab named `Jobs` with the header
+`Posted, Company, Role, Location, Apply URL, Status, Notes` in cells A1:G1,
+or leave that tab blank for the sync to add the header. In the private GitHub
+repository's Actions settings, add `JOB_SHEET_ID` as a repository variable
+and the service-account JSON as the `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON`
+repository secret. The spreadsheet ID is between `/d/` and `/edit` in the URL.
+
+Each workflow run syncs the tracker after its update. Existing URLs are skipped,
+including on retries. Edit Status and Notes directly in the sheet. The sync keeps
+existing rows intact and uses the GitHub checkbox only for a newly imported row.
