@@ -62,6 +62,6 @@ repository's Actions settings, add `JOB_SHEET_ID` as a repository variable
 and the service-account JSON as the `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON`
 repository secret. The spreadsheet ID is between `/d/` and `/edit` in the URL.
 
-Each workflow run syncs the tracker after its update. Existing URLs are skipped,
+Each workflow run syncs the tracker after its update and inserts new jobs directly below the header. Existing URLs are skipped,
 including on retries. Edit Status and Notes directly in the sheet. The sync keeps
 existing rows intact and uses the GitHub checkbox only for a newly imported row.

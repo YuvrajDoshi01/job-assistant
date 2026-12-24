@@ -1,4 +1,4 @@
-"""Append tracked jobs to a private Google Sheet."""
+"""Insert newly tracked jobs at the top of a private Google Sheet."""
 
 import argparse
 import json
@@ -43,11 +43,12 @@ def tracker_rows(markdown):
     return result
 
 
-def append_missing(session, spreadsheet_id, rows):
+def sync_missing(session, spreadsheet_id, rows):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", spreadsheet_id):
         raise ValueError("Use the spreadsheet ID from the Google Sheets link")
-    base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/"
-    response = session.get(base + quote(f"{TAB}!A1:G", safe=""), timeout=30)
+    base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
+    values_url = base + "/values/" + quote(f"{TAB}!A1:G", safe="")
+    response = session.get(values_url, timeout=30)
     response.raise_for_status()
     existing = response.json().get("values", [])
     if existing and existing[0] != HEADERS:
@@ -61,13 +62,33 @@ def append_missing(session, spreadsheet_id, rows):
         if row[4] not in known:
             pending.append(row)
             known.add(row[4])
-    values = pending if existing else [HEADERS, *pending]
-    if values:
-        response = session.post(
-            base + quote(f"{TAB}!A1:G", safe="") + ":append",
-            params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
-            json={"values": values}, timeout=45,
+    if not existing:
+        response = session.put(
+            values_url, params={"valueInputOption": "RAW"},
+            json={"values": [HEADERS, *pending]}, timeout=45,
         )
+        response.raise_for_status()
+    elif pending:
+        metadata = session.get(base, params={"fields": "sheets(properties(sheetId,title))"}, timeout=30)
+        metadata.raise_for_status()
+        sheet_id = next(
+            sheet["properties"]["sheetId"] for sheet in metadata.json()["sheets"]
+            if sheet["properties"]["title"] == TAB
+        )
+        body = {"requests": [
+            {"insertDimension": {
+                "range": {"sheetId": sheet_id, "dimension": "ROWS",
+                          "startIndex": 1, "endIndex": 1 + len(pending)},
+                "inheritFromBefore": False,
+            }},
+            {"updateCells": {
+                "start": {"sheetId": sheet_id, "rowIndex": 1, "columnIndex": 0},
+                "rows": [{"values": [{"userEnteredValue": {"stringValue": cell}}
+                                     for cell in row]} for row in pending],
+                "fields": "userEnteredValue",
+            }},
+        ]}
+        response = session.post(base + ":batchUpdate", json=body, timeout=45)
         response.raise_for_status()
     return len(pending)
 
@@ -81,7 +102,7 @@ def main():
     credentials = service_account.Credentials.from_service_account_info(info, scopes=[SCOPE])
     rows = tracker_rows(args.tracker.read_text(encoding="utf-8"))
     with AuthorizedSession(credentials) as session:
-        count = append_missing(session, spreadsheet_id, rows)
+        count = sync_missing(session, spreadsheet_id, rows)
     print(f"Added {count} jobs to Google Sheets")
 
 

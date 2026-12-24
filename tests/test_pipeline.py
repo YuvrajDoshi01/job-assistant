@@ -200,7 +200,7 @@ class PipelineTests(unittest.TestCase):
         inbox = json.loads((self.directory / "artifacts/tracker-input.json").read_text())
         self.assertEqual([row["url"] for row in inbox], [recent.url])
 
-    def test_sheets_append_skips_existing_jobs_and_preserves_edits(self):
+    def test_sheets_inserts_new_jobs_at_the_top_and_preserves_edits(self):
         from unittest.mock import Mock
 
         listing = {"company": "Example", "title": "Software Engineer Intern",
@@ -212,13 +212,22 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(rows[0][5], "Applied")
         existing = [*rows[0][:5], "Interviewing", "Keep this note"]
         session = Mock()
-        session.get.return_value.json.return_value = {"values": [sync_sheets.HEADERS, existing]}
-        self.assertEqual(sync_sheets.append_missing(session, "sheet_test", rows), 1)
-        self.assertEqual(session.post.call_args.kwargs["json"]["values"], rows[1:])
-        self.assertEqual(session.post.call_args.kwargs["params"]["valueInputOption"], "RAW")
-        session.reset_mock()
+        current = Mock()
+        current.json.return_value = {"values": [sync_sheets.HEADERS, existing]}
+        metadata = Mock()
+        metadata.json.return_value = {"sheets": [{"properties": {"sheetId": 17, "title": "Jobs"}}]}
+        session.get.side_effect = [current, metadata]
+        self.assertEqual(sync_sheets.sync_missing(session, "sheet_test", rows), 1)
+        insert, update = session.post.call_args.kwargs["json"]["requests"]
+        self.assertEqual(insert["insertDimension"]["range"],
+                         {"sheetId": 17, "dimension": "ROWS", "startIndex": 1, "endIndex": 2})
+        self.assertEqual(update["updateCells"]["start"]["rowIndex"], 1)
+        values = update["updateCells"]["rows"][0]["values"]
+        self.assertEqual([cell["userEnteredValue"]["stringValue"] for cell in values], rows[1])
+
+        session.reset_mock(side_effect=True)
         session.get.return_value.json.return_value = {"values": [sync_sheets.HEADERS, existing, rows[1]]}
-        self.assertEqual(sync_sheets.append_missing(session, "sheet_test", rows), 0)
+        self.assertEqual(sync_sheets.sync_missing(session, "sheet_test", rows), 0)
         session.post.assert_not_called()
 
     def test_grounding_and_pdf(self):
