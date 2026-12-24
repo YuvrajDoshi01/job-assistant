@@ -52,9 +52,18 @@ jobs:
           path: state/seen_jobs.json
           key: seen-jobs-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: seen-jobs-v1-
+      - name: Read existing application tracker
+        if: ${{ github.event.repository.private }}
+        uses: actions/checkout@v4
+        with:
+          ref: job-tracker
+          path: tracker-snapshot
+          persist-credentials: false
       - name: Prepare drafts
         env:
           JOB_TRACKER_ENABLED: ${{ github.event.repository.private }}
+          JOB_TRACKER_PATH: tracker-snapshot/JOB_TRACKER.md
+          JOB_TRACKER_SINCE: "2026-12-23T16:08:16+00:00"
         run: |
           if [ -n "$LOCAL_BASE_RESUME" ]; then
             printf '%s\n' "$LOCAL_BASE_RESUME" > resume/base_resume.local.md

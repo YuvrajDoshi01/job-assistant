@@ -10,6 +10,7 @@ import sys
 
 from common import ROOT, cap, dump, private_path, read, require_dry_run, write
 from ingest import ingest, select_new
+from job_tracker import select_untracked
 from notify import notify
 from sync_docs import sync_docs
 from tailor import Tailor, apply_patch, render_pdf
@@ -80,10 +81,13 @@ def run(args, state_path):
         seen_for_ingest = {key: {**value, "status": "reviewed"} if value["status"] == "reported" else value
                            for key, value in seen.items()}
     if os.environ.get("JOB_TRACKER_ENABLED") == "true" and not args.ingest_only:
+        snapshot = Path(os.environ["JOB_TRACKER_PATH"]).read_text(encoding="utf-8")
         scanned, feed_errors = ingest(feeds, {}, None)
+        scanned = select_untracked(scanned, snapshot, os.environ["JOB_TRACKER_SINCE"])
         tracker_input = [{"company": job.company, "title": job.title, "location": job.location,
                           "url": job.url, "posted_at": job.posted_at} for job in scanned]
-        write(ROOT / "artifacts/tracker-input.json", dump(tracker_input))
+        if tracker_input:
+            write(ROOT / "artifacts/tracker-input.json", dump(tracker_input))
         jobs = select_new(scanned, seen_for_ingest, None)
     else:
         jobs, feed_errors = ingest(feeds, seen_for_ingest, jobs_cap if args.ingest_only else None)

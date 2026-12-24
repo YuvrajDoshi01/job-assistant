@@ -22,19 +22,43 @@ POSTED = re.compile(r"<!-- posted:([^>]+) -->")
 IDENTITY = re.compile(r"<!-- job:([a-f0-9]{64}) url:([a-f0-9]{64}) -->")
 
 
+def tracker_identities(current):
+    pairs = IDENTITY.findall(current)
+    return {job_id for job_id, _ in pairs}, {url_id for _, url_id in pairs}
+
+
+def listing_identity(company, title, location, url):
+    parts = (company, title, location)
+    job_id = digest("|".join(" ".join(re.findall(r"\w+", part.lower())) for part in parts))
+    return job_id, digest(canonical_url(url))
+
+
+def select_untracked(jobs, current, since):
+    cutoff = posting_date(since)
+    if cutoff is None:
+        raise ValueError("Job tracker cutoff must be a posting timestamp")
+    known_jobs, known_urls = tracker_identities(current)
+    selected = []
+    for job in jobs:
+        if not job.posted_at or job.posted_at <= cutoff:
+            continue
+        job_id, url_id = listing_identity(job.company, job.title, job.location, job.url)
+        if job_id not in known_jobs and url_id not in known_urls:
+            selected.append(job)
+            known_jobs.add(job_id)
+            known_urls.add(url_id)
+    return selected
+
+
 def merge(current, listings):
-    known_jobs, known_urls = set(), set()
-    for job_id, url_id in IDENTITY.findall(current):
-        known_jobs.add(job_id)
-        known_urls.add(url_id)
+    known_jobs, known_urls = tracker_identities(current)
 
     lines = []
     for listing in listings:
         url = canonical_url(listing["url"])
         fields = ("company", "title", "location")
         parts = [" ".join(listing[key].split()) for key in fields]
-        job_id = digest("|".join(" ".join(re.findall(r"\w+", part.lower())) for part in parts))
-        url_id = digest(url)
+        job_id, url_id = listing_identity(*parts, url)
         if job_id in known_jobs or url_id in known_urls:
             continue
         label = " · ".join(parts)

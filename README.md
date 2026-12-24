@@ -28,3 +28,5 @@ reports in one command. In `JOB_TRACKER.local.md`, change a job's checkbox from
 retain their status. The checklist is excluded from Git.
 
 The Actions summary and tracker sort by the source-reported posting date, newest first. Listings with no posting date are shown last.
+
+On the private repository, discovery compares each scan with the GitHub tracker and only reports previously untracked jobs posted after the initial tracker’s newest posting timestamp (December 23, 2026 at 16:08:16 UTC). The cutoff stays fixed so boards visited later in the rotation can still contribute qualifying listings. Listings without a posting timestamp are excluded from these incremental updates.

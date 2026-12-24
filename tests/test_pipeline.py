@@ -172,6 +172,33 @@ class PipelineTests(unittest.TestCase):
         self.assertLess(tracker.index("Aardvark"), tracker.index("Beta"))
         self.assertIn("- [x] 2026-04-01", tracker)
 
+    def test_incremental_tracker_excludes_known_undated_and_pre_cutoff_jobs(self):
+        def job(company, date):
+            return ingest.make_job("Summer 2027 Software Engineer Intern", company,
+                                   "Boston, MA", URL + "/" + company, JD, date)
+
+        known = job("Known", "2027-01-12")
+        recent = job("New", "2027-01-11")
+        listing = {"company": known.company, "title": known.title,
+                   "location": known.location, "url": known.url}
+        tracker, _ = job_tracker.merge("", [listing])
+        snapshot = self.directory / "JOB_TRACKER.md"
+        snapshot.write_text(tracker)
+        args = argparse.Namespace(ingest_only=False, no_sync=True, links_only=True)
+        candidates = [known, recent, job("Equal", "2027-01-10"),
+                      job("Old", "2027-01-09"), job("Undated", None)]
+        with patch.object(orchestrator, "ROOT", self.directory), \
+                patch.object(orchestrator, "input_json", return_value=[]), \
+                patch.object(orchestrator, "ingest", return_value=(candidates, 0)), \
+                patch.dict(os.environ, {"JOB_TRACKER_ENABLED": "true",
+                                        "JOB_TRACKER_PATH": str(snapshot),
+                                        "JOB_TRACKER_SINCE": "2027-01-10"}):
+            output = orchestrator.run(args, self.directory / "state.json")
+        self.assertEqual(output["matched"], 1)
+        self.assertEqual(output["listings"][0]["url"], recent.url)
+        inbox = json.loads((self.directory / "artifacts/tracker-input.json").read_text())
+        self.assertEqual([row["url"] for row in inbox], [recent.url])
+
     def test_grounding_and_pdf(self):
         markdown = apply_patch(BASE, VALID_PATCH, FACTS)
         self.assertTrue(markdown.endswith("- Analyzed a dataset\n- Built a command-line tool in Python\n"))
