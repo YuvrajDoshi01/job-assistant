@@ -5,6 +5,7 @@ applying. Keep checked rows in this file to preserve your application history.
 
 ## Listings
 
+- [ ] 2026-12-25 · Plexus · Software Engineer Intern - Summer 2027 · Neenah, WI · [Apply](https://plexus.wd504.myworkdayjobs.com/Plexus_Careers/job/Neenah-WI/Intern---Software-Engineer--Fall-2026-_R035782) <!-- job:70e61706126d86681eada337f908c2350a731648d4a8f840df28e947d490812c url:44a75acb0bfdcc784ba39f7d78cd0c597a003fd6a92b98bdab1b6394e542cf13 --> <!-- posted:2026-12-25T14:45:53+00:00 -->
 - [ ] 2026-12-24 · Guardant Health · Software Engineer Intern · Palo Alto, CA · [Apply](https://gh.wd1.myworkdayjobs.com/gh/job/Palo-Alto-CA/Software-Engineer-Intern--_R-101699-1) <!-- job:2e4429d4dd9539e4bf86949e3e3734f506aaefc5544ea2ce67d1caad4151eea8 url:002b0617d87e477e28ade64b8dc8286157ae77c7065b53339010f73d61b07a77 --> <!-- posted:2026-12-24T00:00:00+00:00 -->
 - [x] 2026-12-23 · Engelhart · Quantitative Research Intern · Houston, TX · [Apply](https://job-boards.greenhouse.io/engelhart/jobs/8267059) <!-- job:15f136a4cfef51d131afd9ce1bfbe4a2a3765f4787f4b527a5865d52b5b22db3 url:9f95246f6b48a6d4495886a1a00630093282c11b80ddbe53a833a6ee023aea2b --> <!-- posted:2026-12-23T16:08:16+00:00 -->
 - [ ] 2026-12-23 · Veolia · Manufacturing Software Engineer Intern · Boulder, CO · [Apply](https://jobs.smartrecruiters.com/Veolia/744000168774989) <!-- job:f4df97aa173a353d85db4d5bddab99729efae432ee8ca5c7262e9dc5406855ef url:29723c5adf8b71e6f91d669ff853f9cd9b71fe8fcd36b9585cafb6a6d263eac3 --> <!-- posted:2026-12-23T15:44:33+00:00 -->
