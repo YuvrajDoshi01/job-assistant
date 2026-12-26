@@ -230,6 +230,34 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(sync_sheets.sync_missing(session, "sheet_test", rows), 0)
         session.post.assert_not_called()
 
+    def test_fall_2027_coops_reach_the_existing_sheet(self):
+        feed = {"type": "simplify", "seasons": ["Summer 2027", "Fall 2027"], "url": URL}
+        listing = {"title": "Software Engineering Co-op", "company_name": "Example",
+                   "locations": ["Boston, MA"], "url": URL, "is_visible": True,
+                   "active": True, "terms": ["Fall 2027"], "date_posted": 1797638400}
+        with patch.object(ingest.requests, "get") as get:
+            get.return_value.json.return_value = [
+                listing, {**listing, "title": "Software Engineer Intern", "url": URL + "/intern"},
+                {**listing, "title": "Quant Developer Co-op", "url": URL + "/quant-dev"},
+            ]
+            jobs, errors = ingest.ingest([feed], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual([job.title for job in jobs], ["Software Engineering Co-op (Fall 2027)"])
+        self.assertEqual(jobs, job_tracker.select_untracked(jobs, "", "2026-12-23"))
+        job = jobs[0]
+        tracker, _ = job_tracker.merge("", [{"company": job.company, "title": job.title,
+                                              "location": job.location, "url": job.url,
+                                              "posted_at": job.posted_at}])
+        self.assertEqual(sync_sheets.tracker_rows(tracker)[0][2], job.title)
+        self.assertEqual(job_tracker.select_untracked(jobs, tracker, "2026-12-23"), [])
+
+        quant = ingest.make_job("2027 Autumn Quantitative Research Co‑op", "Quant Firm",
+                                "New York, NY", URL + "/quant", "")
+        self.assertIsNotNone(quant)
+        self.assertTrue(quant.is_quant)
+        self.assertIsNone(ingest.make_job("Fall 2026 Software Engineering Co-op", "Example",
+                                         "Boston, MA", URL, "Similar to our Fall 2027 program"))
+
     def test_grounding_and_pdf(self):
         markdown = apply_patch(BASE, VALID_PATCH, FACTS)
         self.assertTrue(markdown.endswith("- Analyzed a dataset\n- Built a command-line tool in Python\n"))

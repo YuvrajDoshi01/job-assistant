@@ -35,7 +35,22 @@ STATE_CODES = (
 US = re.compile(r"\b(?:United States|USA|U\.S\.?|US|Washington,?\s*D\.?C\.?)\b", re.I)
 US_STATE = re.compile(rf"(?:,\s*|\s-\s)(?:(?i:{STATES})|{STATE_CODES})\b")
 SUMMER = re.compile(r"\b(?:summer[\s,-]+(?:of\s+)?2027|2027[\s,-]+summer)\b", re.I)
-INTERN = re.compile(r"\b(?:internships?|interns?|co[- ]?op)\b", re.I)
+COOP = re.compile(r"\bco[\s\-\u2010-\u2014]?op\b", re.I)
+INTERN = re.compile(r"\bintern(?:ship)?s?\b", re.I)
+FALL_ROLE = re.compile(
+    r"\b(?:software (?:engineer(?:ing)?|developer|development)|SWE|"
+    r"(?:quant|quantitative) research(?:er)?)\b", re.I,
+)
+SEASON_SEPARATOR = r"[\s,/\-\u2010-\u2014]+"
+YEAR = r"(?:20\d{2}|['’]\d{2})"
+SEASON_NAME = r"(?:summer|fall|autumn)"
+TERM = re.compile(
+    rf"\b({SEASON_NAME}){SEASON_SEPARATOR}(?:of\s+)?"
+    rf"(?:{COOP.pattern}{SEASON_SEPARATOR})?({YEAR})\b|"
+    rf"(?<!\w)({YEAR}){SEASON_SEPARATOR}({SEASON_NAME})\b", re.I,
+)
+FALL_2027 = "Fall 2027"
+SUMMER_2027 = "Summer 2027"
 CORE = re.compile(
     r"\b(?:software (?:engineer(?:ing)?|developer|development)|SWE|"
     r"(?:quant|quantitative) (?:research(?:er)?|dev(?:eloper|elopment)?|engineer(?:ing)?))\b",
@@ -68,6 +83,7 @@ class Job:
     job_hash: str
     url_hash: str
     posted_at: str | None = None
+    season: str = SUMMER_2027
 
     @property
     def is_quant(self):
@@ -134,27 +150,46 @@ def posting_date(value):
         return None
 
 
-def make_job(title, company, location, url, markup, posted_at=None, *, us_remote=False, season=""):
+def terms(text):
+    return {
+        ("fall" if name.lower() == "autumn" else name.lower(),
+         "20" + year[-2:] if len(year) == 3 else year)
+        for match in TERM.finditer(text)
+        for name, year in [(match[1] or match[4], match[2] or match[3])]
+    }
+
+
+def make_job(title, company, location, url, markup, posted_at=None, listing_season="", *,
+             us_remote=False, season=""):
     role = CORE.search(title)
-    if not INTERN.search(title) or not (role or ADJACENT.search(title)):
+    coop = COOP.search(title)
+    if not (coop or INTERN.search(title)) or not (role or ADJACENT.search(title)):
         return None
     if not (US.search(location) or US_STATE.search(location) or any(
             US_CITIES.search(item.strip()) for item in location.split(";")) or
             (us_remote and location.strip().lower() in {"remote", "remote - us"})):
         return None
-    if re.search(r"\b(?:summer[\s,-]+(?:of\s+)?20(?!27)\d\d|20(?!27)\d\d[\s,-]+summer)\b",
-                 title, re.I):
-        return None
-    if not SUMMER.search(f"{title}\n{season}\n" + "\n".join(lines(markup))):
+    title_terms = terms(title)
+    job_terms = title_terms or terms(listing_season or season) or terms(" ".join(lines(markup)))
+    if ("fall", "2027") in job_terms and coop and FALL_ROLE.search(title):
+        job_season = FALL_2027
+        if ("fall", "2027") not in title_terms:
+            title += f" ({FALL_2027})"
+        identity_title = title
+    elif ("summer", "2027") in job_terms and not any(
+        name == "summer" and year != "2027" for name, year in title_terms
+    ):
+        job_season = SUMMER_2027
+        identity_title = SUMMER.sub("", title)
+    else:
         return None
     url = canonical_url(url)
-    identity_title = SUMMER.sub("", title)
     identity = "|".join(
         " ".join(re.findall(r"\w+", value.lower()))
         for value in (company, identity_title, location)
     )
     return Job(title, company, location, url, compact(markup), 0 if role else 1,
-               digest(identity), digest(url), posting_date(posted_at))
+               digest(identity), digest(url), posting_date(posted_at), job_season)
 
 
 def greenhouse_boards(text, run_number):
@@ -187,11 +222,14 @@ def records(feed):
         return
     payload = response.json()
     if kind == "simplify":
+        seasons = feed.get("seasons") or [feed["season"]]
         for item in payload:
-            if (item.get("active") and item.get("is_visible") and
-                    feed["season"] in (item.get("terms") or [])):
-                yield (item["title"], item["company_name"], "; ".join(item["locations"]),
-                       item["url"], "", item.get("date_posted"))
+            if not (item.get("active") and item.get("is_visible")):
+                continue
+            for term in seasons:
+                if term in (item.get("terms") or []):
+                    yield (item["title"], item["company_name"], "; ".join(item["locations"]),
+                           item["url"], "", item.get("date_posted"), term)
     elif kind == "greenhouse":
         for item in payload["jobs"]:
             yield item["title"], feed["company"], item["location"]["name"], item["absolute_url"], item.get("content", ""), item.get("first_published")

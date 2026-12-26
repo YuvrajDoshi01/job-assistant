@@ -8,7 +8,7 @@ from urllib.parse import quote
 from zipfile import ZipFile
 
 from common import ROOT, read, write
-from ingest import canonical_url, digest, posting_date
+from ingest import FALL_2027, canonical_url, digest, posting_date
 
 TRACKER = ROOT / "JOB_TRACKER.local.md"
 HEADER = """# Job tracker
@@ -40,7 +40,7 @@ def select_untracked(jobs, current, since):
     known_jobs, known_urls = tracker_identities(current)
     selected = []
     for job in jobs:
-        if not job.posted_at or job.posted_at <= cutoff:
+        if not job.posted_at or (job.season != FALL_2027 and job.posted_at <= cutoff):
             continue
         job_id, url_id = listing_identity(job.company, job.title, job.location, job.url)
         if job_id not in known_jobs and url_id not in known_urls:
