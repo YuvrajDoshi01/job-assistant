@@ -43,16 +43,17 @@ def tracker_rows(markdown):
     return result
 
 
-def sync_missing(session, spreadsheet_id, rows):
+def sync_missing(session, spreadsheet_id, rows, *, tab=TAB):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", spreadsheet_id):
         raise ValueError("Use the spreadsheet ID from the Google Sheets link")
     base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
-    values_url = base + "/values/" + quote(f"{TAB}!A1:G", safe="")
+    range_tab = tab if tab == TAB else "'" + tab.replace("'", "''") + "'"
+    values_url = base + "/values/" + quote(f"{range_tab}!A1:G", safe="")
     response = session.get(values_url, timeout=30)
     response.raise_for_status()
     existing = response.json().get("values", [])
     if existing and existing[0] != HEADERS:
-        raise ValueError("The Jobs tab header does not match the job tracker")
+        raise ValueError(f"The {tab} tab header does not match the expected columns")
     known = set()
     for row in existing[1:]:
         if len(row) >= 5 and row[4]:
@@ -73,7 +74,7 @@ def sync_missing(session, spreadsheet_id, rows):
         metadata.raise_for_status()
         sheet_id = next(
             sheet["properties"]["sheetId"] for sheet in metadata.json()["sheets"]
-            if sheet["properties"]["title"] == TAB
+            if sheet["properties"]["title"] == tab
         )
         body = {"requests": [
             {"insertDimension": {

@@ -67,3 +67,12 @@ including on retries. Edit Status and Notes directly in the sheet. The sync keep
 existing rows intact and uses the GitHub checkbox only for a newly imported row.
 
 The tracker also accepts US Fall 2027 software engineering and quantitative research co-ops. These use the existing tracker and Google Sheets Jobs tab. Active, dated Fall co-ops can be added on first discovery even if their posting date predates the Summer tracker cutoff.
+
+### Public Handshake leads
+
+The **Handshake discovery** workflow queries the Brave web index daily and writes leads to a separate **Handshake Leads** tab. It checks only indexed public job URLs. These are leads for manual review: search snippets can omit details or be stale. Confirm the location, deadline, and eligibility on the posting.
+
+1. Create a blank tab named **Handshake Leads** in the same private spreadsheet.
+2. In the repository's **Settings → Secrets and variables → Actions**, add the secret `BRAVE_SEARCH_API_KEY`. The workflow reuses `JOB_SHEET_ID` and `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON` from the existing Sheets setup.
+3. Add the Actions variable `HANDSHAKE_SEARCH_ENABLED` with value `true`.
+4. Open **Actions → Handshake discovery → Run workflow** to check the first run. The daily schedule uses three search requests per run. Check your provider's pricing and spending limit before enabling.
