@@ -40,10 +40,10 @@ def select_untracked(jobs, current, since):
     known_jobs, known_urls = tracker_identities(current)
     selected = []
     for job in jobs:
-        if not job.posted_at or (job.season != FALL_2027 and job.posted_at <= cutoff):
+        if job.posted_at and job.season != FALL_2027 and job.posted_at <= cutoff:
             continue
         job_id, url_id = listing_identity(job.company, job.title, job.location, job.url)
-        if job_id not in known_jobs and url_id not in known_urls:
+        if url_id not in known_urls and (not job.posted_at or job_id not in known_jobs):
             selected.append(job)
             known_jobs.add(job_id)
             known_urls.add(url_id)
@@ -59,12 +59,12 @@ def merge(current, listings):
         fields = ("company", "title", "location")
         parts = [" ".join(listing[key].split()) for key in fields]
         job_id, url_id = listing_identity(*parts, url)
-        if job_id in known_jobs or url_id in known_urls:
+        posted = posting_date(listing.get("posted_at"))
+        if url_id in known_urls or (posted and job_id in known_jobs):
             continue
         label = " · ".join(parts)
         label = re.sub(r'([\\*_{}\[\]()<>!#&])', r'\\\1', label)
         target = quote(url, safe=":/?=&%+@,;~-")
-        posted = posting_date(listing.get("posted_at"))
         display_date = posted[:10] if posted else "Posting date unavailable"
         date_marker = f" <!-- posted:{posted} -->" if posted else ""
         lines.append(f"- [ ] {display_date} · {label} · [Apply]({target}) "

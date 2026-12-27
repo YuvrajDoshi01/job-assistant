@@ -415,11 +415,10 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                     for record in records(source):
                         if posted_today:
                             published = posting_date(record[5]) if len(record) > 5 else None
-                            if not published:
-                                continue
-                            instant = datetime.fromisoformat(published)
-                            if instant > now or instant.astimezone(eastern).date() != today:
-                                continue
+                            if published:
+                                instant = datetime.fromisoformat(published)
+                                if instant > now or instant.astimezone(eastern).date() != today:
+                                    continue
                         try:
                             job = make_job(*record, us_remote=source.get("us_remote", False),
                                            season=source.get("season", ""))
@@ -457,7 +456,7 @@ def select_new(jobs, seen, limit):
     candidates = sorted(jobs, key=lambda item: (not item.description, item.company.casefold(), item.title, item.url))
     candidates.sort(key=lambda item: item.posted_at or "", reverse=True)
     for job in candidates:
-        if job.url_hash in urls or job.job_hash in hashes:
+        if job.url_hash in urls or (job.posted_at and job.job_hash in hashes):
             continue
         selected.append(job)
         urls.add(job.url_hash)
