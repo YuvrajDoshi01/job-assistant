@@ -8,6 +8,7 @@ import time
 from html import unescape
 import re
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import requests
@@ -391,6 +392,10 @@ def records(feed):
 
 def ingest(feeds, seen, limit, *, diagnostics=None):
     jobs, errors = [], 0
+    eastern = ZoneInfo("America/New_York")
+    now = datetime.now(timezone.utc)
+    posted_today = os.environ.get("JOB_POSTED_TODAY") == "true"
+    today = now.astimezone(eastern).date()
     completed = 0
     if diagnostics is not None:
         diagnostics["feed_sources_succeeded"] = 0
@@ -408,6 +413,13 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
             for source in sources:
                 try:
                     for record in records(source):
+                        if posted_today:
+                            published = posting_date(record[5]) if len(record) > 5 else None
+                            if not published:
+                                continue
+                            instant = datetime.fromisoformat(published)
+                            if instant > now or instant.astimezone(eastern).date() != today:
+                                continue
                         try:
                             job = make_job(*record, us_remote=source.get("us_remote", False),
                                            season=source.get("season", ""))
