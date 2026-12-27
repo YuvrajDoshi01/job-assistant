@@ -80,9 +80,10 @@ def run(args, state_path):
     if links_only:
         seen_for_ingest = {key: {**value, "status": "reviewed"} if value["status"] == "reported" else value
                            for key, value in seen.items()}
+    ingest_diagnostics = {}
     if os.environ.get("JOB_TRACKER_ENABLED") == "true" and not args.ingest_only:
         snapshot = Path(os.environ["JOB_TRACKER_PATH"]).read_text(encoding="utf-8")
-        scanned, feed_errors = ingest(feeds, {}, None)
+        scanned, feed_errors = ingest(feeds, {}, None, diagnostics=ingest_diagnostics)
         scanned = select_untracked(scanned, snapshot, os.environ["JOB_TRACKER_SINCE"])
         tracker_input = [{"company": job.company, "title": job.title, "location": job.location,
                           "url": job.url, "posted_at": job.posted_at} for job in scanned]
@@ -90,8 +91,9 @@ def run(args, state_path):
             write(ROOT / "artifacts/tracker-input.json", dump(tracker_input))
         jobs = select_new(scanned, seen_for_ingest, None)
     else:
-        jobs, feed_errors = ingest(feeds, seen_for_ingest, jobs_cap if args.ingest_only else None)
-    summary = {"matched": len(jobs), "feed_errors": feed_errors, "llm_calls": 0, "jobs": []}
+        jobs, feed_errors = ingest(feeds, seen_for_ingest, jobs_cap if args.ingest_only else None,
+                                  diagnostics=ingest_diagnostics)
+    summary = {"matched": len(jobs), "feed_errors": feed_errors, **ingest_diagnostics, "llm_calls": 0, "jobs": []}
     if args.ingest_only:
         return summary
     if os.getenv("GITHUB_STEP_SUMMARY") or links_only:
@@ -186,7 +188,11 @@ def main():
                         "job_errors": sum("error" in item for item in summary["jobs"])}))
             if not args.ingest_only and (summary["matched"] or summary["feed_errors"]):
                 notify(summary)
-            return int(bool(summary["feed_errors"] or any("error" in item for item in summary["jobs"])))
+            all_feeds_failed = summary["feed_errors"] and not summary.get("feed_sources_succeeded", 0)
+            if summary["feed_errors"] and not all_feeds_failed:
+                print(f"::warning::{summary['feed_errors']} feed error(s); "
+                      f"{summary['feed_sources_succeeded']} source(s) completed.")
+            return int(bool(all_feeds_failed or any("error" in item for item in summary["jobs"])))
     except ConfigurationError as error:
         print(f"Run failed. {error}", file=sys.stderr)
         return 1

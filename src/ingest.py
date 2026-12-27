@@ -3,6 +3,8 @@ import hashlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import os
+import logging
+import time
 from html import unescape
 import re
 from dataclasses import dataclass
@@ -209,11 +211,67 @@ def greenhouse_boards(text, run_number):
         yield {"type": "greenhouse", "company": boards[slug], "board": slug, "timeout": 5}
 
 
+TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+LOGGER = logging.getLogger(__name__)
+
+
+def feed_label(feed):
+    kind = re.sub(r"[^a-zA-Z0-9_-]", "", str(feed.get("type", "unknown")))[:40]
+    if feed.get("board"):
+        board = re.sub(r"[^a-zA-Z0-9_-]", "", str(feed["board"]))[:80]
+        return f"{kind}/{board}"
+    try:
+        host = urlsplit(feed.get("url", "")).hostname or "unknown"
+    except ValueError:
+        host = "unknown"
+    return f"{kind}/{re.sub(r'[^a-zA-Z0-9.-]', '', host)[:100]}"
+
+
+def error_label(error):
+    response = getattr(error, "response", None)
+    return f"HTTP {response.status_code}" if response is not None else type(error).__name__
+
+
+def fetch_feed(url, timeout, feed):
+    for attempt in range(4):
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            return response
+        except requests.RequestException as error:
+            response = error.response
+            transient = (
+                response.status_code in TRANSIENT_HTTP if response is not None
+                else isinstance(error, (requests.Timeout, requests.ConnectionError))
+                and not isinstance(error, requests.exceptions.SSLError)
+            )
+            if not transient or attempt == 3:
+                raise
+            delay = 2 ** attempt
+            if response is not None and response.headers.get("Retry-After"):
+                hint = response.headers["Retry-After"].strip()
+                try:
+                    if hint.isascii() and hint.isdigit():
+                        wait = int(hint)
+                    else:
+                        when = parsedate_to_datetime(hint)
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=timezone.utc)
+                        wait = (when - datetime.now(timezone.utc)).total_seconds()
+                    delay = max(delay, wait)
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            if delay > 30:
+                raise
+            LOGGER.warning("%s: %s; retry %d/3 in %.1fs", feed_label(feed), error_label(error),
+                           attempt + 1, delay)
+            time.sleep(delay)
+
+
 def records(feed):
     kind = feed["type"]
     url = ENDPOINTS[kind].format(quote(feed["board"], safe="")) if kind in ENDPOINTS else feed["url"]
-    response = requests.get(url, timeout=feed.get("timeout", 15))
-    response.raise_for_status()
+    response = fetch_feed(url, feed.get("timeout", 15), feed)
     if kind == "rss":
         for item in ElementTree.fromstring(response.content).findall("./channel/item"):
             yield (item.findtext("title", ""), item.findtext("company", feed.get("company", "")),
@@ -251,15 +309,17 @@ def records(feed):
         raise ValueError("Unknown feed type")
 
 
-def ingest(feeds, seen, limit):
+def ingest(feeds, seen, limit, *, diagnostics=None):
     jobs, errors = [], 0
+    completed = 0
+    if diagnostics is not None:
+        diagnostics["feed_sources_succeeded"] = 0
     if limit == 0:
         return jobs, errors
     for feed in feeds:
         try:
             if feed.get("type") == "greenhouse_directory":
-                directory = requests.get(feed["url"], timeout=15)
-                directory.raise_for_status()
+                directory = fetch_feed(feed["url"], 15, feed)
                 run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or
                                  (datetime.now(timezone.utc).timestamp() // 900))
                 sources = greenhouse_boards(directory.text, run_number)
@@ -271,24 +331,26 @@ def ingest(feeds, seen, limit):
                         try:
                             job = make_job(*record, us_remote=source.get("us_remote", False),
                                            season=source.get("season", ""))
-                        except (ValueError, TypeError, AttributeError):
+                        except (ValueError, TypeError, AttributeError) as error:
+                            LOGGER.warning("%s: posting skipped (%s)", feed_label(source), error_label(error))
                             errors += 1
                             continue
                         if job:
                             jobs.append(job)
-                except requests.HTTPError as error:
-                    if feed.get("type") != "greenhouse_directory":
-                        raise
-                    if error.response.status_code not in {404, 410}:
+                    completed += 1
+                except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
+                    status = getattr(getattr(error, "response", None), "status_code", None)
+                    directory_board = feed.get("type") == "greenhouse_directory"
+                    if not (directory_board and status in {404, 410}):
                         errors += 1
-                    if error.response.status_code == 429:
+                        LOGGER.warning("%s: feed failed (%s)", feed_label(source), error_label(error))
+                    if directory_board and status == 429:
                         break
-                except requests.RequestException:
-                    if feed.get("type") != "greenhouse_directory":
-                        raise
-                    errors += 1
-        except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError):
+        except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
             errors += 1
+            LOGGER.warning("%s: feed discovery failed (%s)", feed_label(feed), error_label(error))
+    if diagnostics is not None:
+        diagnostics["feed_sources_succeeded"] = completed
     return select_new(jobs, seen, limit), errors
 
 
