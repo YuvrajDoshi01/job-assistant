@@ -62,6 +62,26 @@ ADJACENT = re.compile(
     r"\b(?:quant(?:itative)?|algorithmic trading|systematic trading|trading analyst|"
     r"trader|trading|financial engineering|market microstructure)\b", re.I
 )
+AI_ML = re.compile(
+    r"\b(?:(?:AI|ML|machine learning|artificial intelligence|deep learning|NLP|computer vision)\s+"
+    r"(?:engineer(?:ing)?|research(?:er)?|scientist|intern(?:ship)?)|applied scientist)\b", re.I
+)
+RISK = re.compile(
+    r"\b(?:credit|market|model|financial|liquidity|enterprise) risk\b|"
+    r"\brisk (?:analytics|analyst|modeling|quant|management|intern)\b", re.I
+)
+AMBIGUOUS_ROLE = re.compile(
+    r"\b(?:engineering|engineer|technology|technical|research|data science|analytics|"
+    r"AI|ML|machine learning)\s+(?:intern(?:ship)?|co[\s-]?op)\b", re.I
+)
+OTHER_ENGINEERING = re.compile(
+    r"\b(?:mechanical|civil|structural|chemical|manufacturing|industrial|electrical)\s+engineer", re.I
+)
+GREENHOUSE_DETAIL = re.compile(r"/([A-Za-z0-9_-]+)/jobs/([0-9]+)/?")
+GREENHOUSE_DETAIL_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io"}
+MAX_DESCRIPTION_LOOKUPS = 12
+DESCRIPTION_LOOKUP_WINDOW_SEC = 30
+
 SECTION = re.compile(
     r"^(?:responsibilities|requirements|qualifications|what you(?:'ll| will) (?:do|bring)|"
     r"what we(?:'re| are) looking for|(?:minimum|preferred|basic|required) qualifications|"
@@ -161,11 +181,54 @@ def terms(text):
     }
 
 
+def title_category(title):
+    if CORE.search(title):
+        return "quant_core" if re.search(r"\bquant(?:itative)?\b", title, re.I) else "software"
+    if ADJACENT.search(title) or RISK.search(title):
+        return "quant_adjacent"
+    if AI_ML.search(title):
+        return "software"
+    return None
+
+
+def ambiguous_role(title):
+    return bool(AMBIGUOUS_ROLE.search(title) and not OTHER_ENGINEERING.search(title))
+
+
+def description_category(markup):
+    # Prefer responsibilities and qualifications. Some ATS posts have no recognized headings.
+    evidence = compact(markup) or " ".join(lines(markup))
+    if ADJACENT.search(evidence) or RISK.search(evidence):
+        return "quant_adjacent"
+    if CORE.search(evidence) or AI_ML.search(evidence) or re.search(
+        r"\b(?:machine learning models|ML models|train(?:ing)? (?:AI|ML) models|"
+        r"infrastructure engineering|develop (?:production )?software)\b", evidence, re.I
+    ):
+        return "software"
+    return None
+
+
+def greenhouse_description(url, timeout):
+    parsed = urlsplit(url)
+    match = GREENHOUSE_DETAIL.fullmatch(parsed.path)
+    if (parsed.scheme != "https" or parsed.hostname not in GREENHOUSE_DETAIL_HOSTS
+            or parsed.username or parsed.password or not match):
+        return None
+    board, job_id = match.groups()
+    detail = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{job_id}"
+    response = fetch_feed(detail, timeout, {"type": "greenhouse", "board": board})
+    return response.json().get("content", "")
+
+
 def make_job(title, company, location, url, markup, posted_at=None, listing_season="", *,
              us_remote=False, season=""):
-    role = CORE.search(title)
     coop = COOP.search(title)
-    if not (coop or INTERN.search(title)) or not (role or ADJACENT.search(title)):
+    if not (coop or INTERN.search(title)):
+        return None
+    category = title_category(title)
+    if category is None and markup and ambiguous_role(title):
+        category = description_category(markup)
+    if category is None:
         return None
     if not (US.search(location) or US_STATE.search(location) or any(
             US_CITIES.search(item.strip()) for item in location.split(";")) or
@@ -190,7 +253,7 @@ def make_job(title, company, location, url, markup, posted_at=None, listing_seas
         " ".join(re.findall(r"\w+", value.lower()))
         for value in (company, identity_title, location)
     )
-    return Job(title, company, location, url, compact(markup), 0 if role else 1,
+    return Job(title, company, location, url, compact(markup), 1 if category == "quant_adjacent" else 0,
                digest(identity), digest(url), posting_date(posted_at), job_season)
 
 
@@ -281,13 +344,30 @@ def records(feed):
     payload = response.json()
     if kind == "simplify":
         seasons = feed.get("seasons") or [feed["season"]]
-        for item in payload:
+        lookups = 0
+        lookup_deadline = time.monotonic() + DESCRIPTION_LOOKUP_WINDOW_SEC
+        for item in sorted(payload, key=lambda row: posting_date(row.get("date_posted")) or "", reverse=True):
             if not (item.get("active") and item.get("is_visible")):
                 continue
-            for term in seasons:
-                if term in (item.get("terms") or []):
-                    yield (item["title"], item["company_name"], "; ".join(item["locations"]),
-                           item["url"], "", item.get("date_posted"), term)
+            terms_for_item = [term for term in seasons if term in (item.get("terms") or [])]
+            if not terms_for_item:
+                continue
+            title, url = item["title"], item["url"]
+            location = "; ".join(item["locations"])
+            description = ""
+            if (lookups < MAX_DESCRIPTION_LOOKUPS and time.monotonic() < lookup_deadline
+                    and title_category(title) is None
+                    and ambiguous_role(title)
+                    and (US.search(location) or US_STATE.search(location) or US_CITIES.search(location))
+                    and urlsplit(url).hostname in GREENHOUSE_DETAIL_HOSTS
+                    and GREENHOUSE_DETAIL.fullmatch(urlsplit(url).path)):
+                lookups += 1
+                try:
+                    description = greenhouse_description(url, min(feed.get("timeout", 15), 5)) or ""
+                except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+                    LOGGER.warning("%s: ATS description unavailable (%s)", feed_label(feed), error_label(error))
+            for term in terms_for_item:
+                yield (title, item["company_name"], location, url, description, item.get("date_posted"), term)
     elif kind == "greenhouse":
         for item in payload["jobs"]:
             yield item["title"], feed["company"], item["location"]["name"], item["absolute_url"], item.get("content", ""), item.get("first_published")
