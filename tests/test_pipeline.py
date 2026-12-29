@@ -120,6 +120,8 @@ class PipelineTests(unittest.TestCase):
             self.assertAlmostEqual(pace.next_request, 100 + 1 / ingest.GREENHOUSE_REQUESTS_PER_SECOND)
             pace.backoff(25)
             self.assertEqual(pace.next_request, 125)
+            self.assertEqual(pace.requests_per_second, 6)
+            self.assertEqual(pace.rate_limits, 1)
             pace.backoff(120)
             with self.assertRaises(ingest.GreenhouseDeferred):
                 pace.reserve()
@@ -145,6 +147,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(diagnostics["greenhouse_batch"], {
             "number": 1, "total_batches": 4, "scheduled": 3, "succeeded": 1,
             "unavailable": 1, "failed": 0, "deferred": 1,
+            "rate_limits": 0, "final_requests_per_second": 15,
         })
 
     def test_ats_rotation_and_board_alerts_use_the_existing_filters(self):

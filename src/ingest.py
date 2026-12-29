@@ -26,7 +26,7 @@ ENDPOINTS = {
 DIRECTORY_BATCHES = {"ashby": 8, "lever": 4, "smartrecruiters": 4}
 GREENHOUSE_SHARDS = 4
 GREENHOUSE_WORKERS = 12
-GREENHOUSE_REQUESTS_PER_SECOND = 6
+GREENHOUSE_REQUESTS_PER_SECOND = 15
 GREENHOUSE_SCAN_SECONDS = 320
 BOARD_JOBS = {
     "app.ripplematch.com": r"/v2/public/job/[A-Za-z0-9-]+",
@@ -474,6 +474,11 @@ class GreenhouseDeferred(Exception):
 class GreenhousePacer:
     def __init__(self, deadline):
         self.deadline = deadline
+        self.requests_per_second = int(os.getenv("GREENHOUSE_REQUESTS_PER_SECOND") or
+                                       GREENHOUSE_REQUESTS_PER_SECOND)
+        if not 1 <= self.requests_per_second <= GREENHOUSE_REQUESTS_PER_SECOND:
+            raise ValueError("GREENHOUSE_REQUESTS_PER_SECOND must be between 1 and 15")
+        self.rate_limits = 0
         self.next_request = 0
         self.lock = Lock()
         self.stopped = False
@@ -486,12 +491,14 @@ class GreenhousePacer:
                     raise GreenhouseDeferred
                 delay = self.next_request - now
                 if delay <= 0:
-                    self.next_request = now + 1 / GREENHOUSE_REQUESTS_PER_SECOND
+                    self.next_request = now + 1 / self.requests_per_second
                     return
             time.sleep(min(delay, 1))
 
     def backoff(self, delay):
         with self.lock:
+            self.rate_limits += 1
+            self.requests_per_second = min(self.requests_per_second, 6)
             if delay > 30:
                 self.stopped = True
             else:
@@ -594,6 +601,7 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                 diagnostics["greenhouse_batch"] = {
                     "number": (run_number - 1) % GREENHOUSE_SHARDS + 1,
                     "total_batches": GREENHOUSE_SHARDS, **stats,
+                    "rate_limits": pace.rate_limits, "final_requests_per_second": pace.requests_per_second,
                 }
     if diagnostics is not None:
         diagnostics["feed_sources_succeeded"] = completed

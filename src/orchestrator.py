@@ -107,7 +107,8 @@ def run(args, state_path):
     if batch and summary_path:
         with Path(summary_path).open("a", encoding="utf-8") as stream:
             stream.write(f"## Greenhouse batch {batch['number']}/{batch['total_batches']}\n\n")
-            for key in ("scheduled", "succeeded", "unavailable", "failed", "deferred"):
+            for key in ("scheduled", "succeeded", "unavailable", "failed", "deferred",
+                        "rate_limits", "final_requests_per_second"):
                 stream.write(f"- {key.capitalize()}: {batch[key]}\n")
             stream.write("\n")
     if os.getenv("GITHUB_STEP_SUMMARY") or links_only:

@@ -92,4 +92,4 @@ Use the public job link and the title and location exactly as listed. Include
 role, location, date, and duplicate rules. The workflow treats links as data
 and does not fetch the RippleMatch or Wellfound page during this import.
 
-The Greenhouse batch runs with up to 12 workers and starts at most six requests per second, including retries. A rate limit pauses Greenhouse requests across all workers. The Actions summary reports successful, unavailable, failed, and deferred boards for each batch.
+The Greenhouse batch runs with up to 12 workers and starts at most 15 requests per second, including retries. Set the GitHub Actions variable `GREENHOUSE_REQUESTS_PER_SECOND` to a lower cap if needed. HTTP 429 pauses requests across all Greenhouse workers and caps the rest of that run at six requests per second. The Actions summary reports successful, unavailable, failed, and deferred boards for each batch.
