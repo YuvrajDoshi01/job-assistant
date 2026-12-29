@@ -425,7 +425,8 @@ def records(feed):
                 "<h3>" + section["text"] + "</h3>" + section["content"]
                 for section in item.get("lists", []) if section.get("text")
             )
-            yield item["text"], feed["company"], item["categories"].get("location", ""), item["applyUrl"], jd, item.get("publishedAt")
+            posted_at = posting_date(item.get("createdAt")) or posting_date(item.get("publishedAt"))
+            yield item["text"], feed["company"], item["categories"].get("location", ""), item["applyUrl"], jd, posted_at
     elif kind == "ashby":
         for item in payload["jobs"]:
             if item.get("isListed", True):

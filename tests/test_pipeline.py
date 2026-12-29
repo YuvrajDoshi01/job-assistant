@@ -91,6 +91,21 @@ class PipelineTests(unittest.TestCase):
             feed = {"type": "rss", "url": URL, "company": "Example", "location": "NYC"}
             self.assertEqual(list(ingest.records(feed))[0][:4], ("Intern", "Example", "NYC", URL))
 
+    def test_lever_uses_creation_date_then_publication_date(self):
+        feed = {"type": "lever", "board": "Example", "company": "Example"}
+        entry = {"text": "Software Engineering Intern (Summer 2027)",
+                 "categories": {"location": "Boston, MA"}, "applyUrl": URL}
+        with patch.object(ingest, "fetch_feed") as fetch:
+            fetch.return_value.json.return_value = [
+                {**entry, "createdAt": 1790650275686, "publishedAt": "2026-12-29"},
+                {**entry, "createdAt": "", "publishedAt": "2026-12-29"},
+                entry,
+            ]
+            self.assertEqual(
+                [record[5] for record in ingest.records(feed)],
+                ["2026-09-29T02:51:15+00:00", "2026-12-29T00:00:00+00:00", None],
+            )
+
     def test_board_directory_rotates_and_deduplicates(self):
         csv_data = "ats,slug,company_name\n" + "\n".join(
             f"greenhouse,board{i:02},Company {i}" for i in range(66)
