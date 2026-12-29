@@ -19,8 +19,14 @@ ENDPOINTS = {
     "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{}/jobs?content=true",
     "lever": "https://api.lever.co/v0/postings/{}?mode=json",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{}",
+    "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{}/postings?country=us&limit=100",
 }
-GREENHOUSE_BATCH_SIZE = 64
+DIRECTORY_BATCHES = {"greenhouse": 64, "ashby": 8, "lever": 4, "smartrecruiters": 4}
+BOARD_JOBS = {
+    "app.ripplematch.com": r"/v2/public/job/[A-Za-z0-9-]+",
+    "wellfound.com": r"/jobs/\d+(?:-[^/]+)?",
+    "www.wellfound.com": r"/jobs/\d+(?:-[^/]+)?",
+}
 US_CITIES = re.compile(r"\b(?:NYC|New York City|San Francisco|Seattle|Chicago|Boston)\b|^SF$", re.I)
 TRACKING = {"source", "ref", "referrer", "gh_src", "lever-source", "fbclid", "gclid"}
 STATES = (
@@ -258,21 +264,37 @@ def make_job(title, company, location, url, markup, posted_at=None, listing_seas
                digest(identity), digest(url), posting_date(posted_at), job_season)
 
 
-def greenhouse_boards(text, run_number):
-    boards = {}
+def directory_boards(text, run_number, batches):
+    boards = {kind: {} for kind in batches}
     for row in csv.DictReader(text.splitlines()):
-        if row["ats"] != "greenhouse" or not re.fullmatch(r"[A-Za-z0-9_-]+", row["slug"]):
+        kind, slug = row["ats"], row["slug"]
+        if kind in boards and re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+            # Some boards use mixed-case IDs.
+            boards[kind][slug.lower()] = (slug, row["company_name"] or slug)
+    if not any(boards.values()):
+        raise ValueError("Empty ATS directory")
+    for kind, batch_size in batches.items():
+        ordered = sorted(boards[kind])
+        if not ordered:
             continue
-        slug = row["slug"].lower()
-        boards[slug] = row["company_name"] or slug
-    ordered = sorted(boards)
-    if not ordered:
-        raise ValueError("Empty Greenhouse directory")
-    start = (run_number - 1) * GREENHOUSE_BATCH_SIZE
-    size = min(len(ordered), GREENHOUSE_BATCH_SIZE)
-    for offset in range(size):
-        slug = ordered[(start + offset) % len(ordered)]
-        yield {"type": "greenhouse", "company": boards[slug], "board": slug, "timeout": 5}
+        start = (run_number - 1) * batch_size
+        for offset in range(min(len(ordered), batch_size)):
+            slug, company = boards[kind][ordered[(start + offset) % len(ordered)]]
+            yield {"type": kind, "company": company, "board": slug, "timeout": 5}
+
+
+def board_alert_records(listings):
+    if not isinstance(listings, list) or len(listings) > 20:
+        raise ValueError("Supply a JSON array with at most 20 job alerts")
+    for item in listings:
+        url = urlsplit(canonical_url(item["apply_url"]))
+        pattern = BOARD_JOBS.get(url.hostname)
+        if not pattern or not re.fullmatch(pattern, url.path):
+            raise ValueError("Use a public RippleMatch or Wellfound job link")
+        host = "wellfound.com" if url.hostname == "www.wellfound.com" else url.hostname
+        public_url = urlunsplit(("https", host, url.path, "", ""))
+        yield (item["title"], item["company"], item["location"], public_url,
+               item.get("description", ""), item.get("posted_at"))
 
 
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
@@ -334,6 +356,9 @@ def fetch_feed(url, timeout, feed):
 
 def records(feed):
     kind = feed["type"]
+    if kind == "board_alerts":
+        yield from board_alert_records(feed["listings"])
+        return
     url = ENDPOINTS[kind].format(quote(feed["board"], safe="")) if kind in ENDPOINTS else feed["url"]
     response = fetch_feed(url, feed.get("timeout", 15), feed)
     if kind == "rss":
@@ -383,6 +408,36 @@ def records(feed):
         for item in payload["jobs"]:
             if item.get("isListed", True):
                 yield item["title"], feed["company"], item["location"], item["applyUrl"], item.get("descriptionHtml", ""), item.get("publishedAt")
+    elif kind == "smartrecruiters":
+        looked_up = 0
+        for item in payload["content"]:
+            title = item["name"]
+            if not (INTERN.search(title) or COOP.search(title)):
+                continue
+            if title_category(title) is None and not ambiguous_role(title):
+                continue
+            location = item["location"]
+            if (location.get("country") or "").lower() != "us":
+                continue
+            if looked_up == 4:
+                break
+            looked_up += 1
+            detail = url.split("?", 1)[0] + "/" + quote(str(item["id"]), safe="")
+            try:
+                job = fetch_feed(detail, feed.get("timeout", 15), feed).json()
+            except requests.HTTPError as error:
+                if error.response is not None and error.response.status_code in {404, 410}:
+                    continue
+                raise
+            sections = job.get("jobAd", {}).get("sections", {})
+            description = "".join(
+                f"<h2>{section}</h2><div>" + (sections.get(key, {}).get("text") or "") + "</div>"
+                for key, section in (("jobDescription", "Responsibilities"),
+                                     ("qualifications", "Qualifications"))
+            )
+            if job.get("applyUrl"):
+                where = ", ".join(filter(None, (location.get("city"), location.get("region"), "USA")))
+                yield title, feed["company"], where, job["applyUrl"], description, item.get("releasedDate")
     elif kind == "curated":
         for item in payload:
             yield item["title"], item["company"], item["location"], item["apply_url"], item.get("description", ""), item.get("posted_at")
@@ -403,14 +458,19 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
         return jobs, errors
     for feed in feeds:
         try:
-            if feed.get("type") == "greenhouse_directory":
+            is_directory = feed.get("type") in {"greenhouse_directory", "ats_directory"}
+            if is_directory:
                 directory = fetch_feed(feed["url"], 15, feed)
                 run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or
                                  (datetime.now(timezone.utc).timestamp() // 900))
-                sources = greenhouse_boards(directory.text, run_number)
+                batches = DIRECTORY_BATCHES if feed["type"] == "ats_directory" else {"greenhouse": 64}
+                sources = directory_boards(directory.text, run_number, batches)
             else:
                 sources = [feed]
+            throttled = set()
             for source in sources:
+                if source.get("type") in throttled:
+                    continue
                 try:
                     for record in records(source):
                         if posted_today:
@@ -431,12 +491,11 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                     completed += 1
                 except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
                     status = getattr(getattr(error, "response", None), "status_code", None)
-                    directory_board = feed.get("type") == "greenhouse_directory"
-                    if not (directory_board and status in {404, 410}):
+                    if not (is_directory and status in {404, 410}):
                         errors += 1
                         LOGGER.warning("%s: feed failed (%s)", feed_label(source), error_label(error))
-                    if directory_board and status == 429:
-                        break
+                    if is_directory and status == 429:
+                        throttled.add(source["type"])
         except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
             errors += 1
             LOGGER.warning("%s: feed discovery failed (%s)", feed_label(feed), error_label(error))

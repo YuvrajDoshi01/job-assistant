@@ -96,11 +96,48 @@ class PipelineTests(unittest.TestCase):
             f"greenhouse,board{i:02},Company {i}" for i in range(66)
         )
         csv_data += "\ngreenhouse,board00,Company 0\nlever,other,Other\n"
-        first = list(ingest.greenhouse_boards(csv_data, 1))
-        second = list(ingest.greenhouse_boards(csv_data, 2))
+        first = list(ingest.directory_boards(csv_data, 1, {"greenhouse": 64}))
+        second = list(ingest.directory_boards(csv_data, 2, {"greenhouse": 64}))
         self.assertEqual(len(first), 64)
         self.assertEqual([item["board"] for item in second[:3]], ["board64", "board65", "board00"])
         self.assertEqual(len({item["board"] for item in first + second}), 66)
+
+    def test_ats_rotation_and_board_alerts_use_the_existing_filters(self):
+        csv_data = ("ats,slug,company_name\nashby,Startup,Startup\nlever,Example,Example\n"
+                    "smartrecruiters,BoschGroup,Bosch\nother,skip,Skip\n")
+        boards = list(ingest.directory_boards(csv_data, 1, ingest.DIRECTORY_BATCHES))
+        self.assertEqual([(board["type"], board["board"]) for board in boards],
+                         [("ashby", "Startup"), ("lever", "Example"),
+                          ("smartrecruiters", "BoschGroup")])
+        base = {"title": "Software Engineering Intern (Summer 2027)",
+                "company": "Example", "location": "Boston, MA"}
+        alerts = [{**base, "apply_url": "https://app.ripplematch.com/v2/public/job/abc123?ref=mail"},
+                  {**base, "apply_url": "https://www.wellfound.com/jobs/1234-intern?tracking=mail"},
+                  {**base, "title": "Software Engineering Intern (Summer 2026)",
+                   "apply_url": "https://wellfound.com/jobs/5678-intern"}]
+        jobs, errors = ingest.ingest([{"type": "board_alerts", "listings": alerts}], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual({job.url for job in jobs}, {
+            "https://app.ripplematch.com/v2/public/job/abc123",
+            "https://wellfound.com/jobs/1234-intern",
+        })
+
+    def test_smartrecruiters_checks_posting_details_before_adding_jobs(self):
+        feed = {"type": "smartrecruiters", "company": "Example", "board": "Example"}
+        listing = {"id": "123", "name": "Software Engineering Intern",
+                   "location": {"city": "Pittsburgh", "region": "PA", "country": "us"},
+                   "releasedDate": "2026-12-23"}
+        detail = {"applyUrl": "https://jobs.smartrecruiters.com/Example/123-intern",
+                  "jobAd": {"sections": {"jobDescription": {"text": "Program runs in Summer 2027"},
+                                        "qualifications": {"text": "Experience with Python"}}}}
+        with patch.object(ingest, "fetch_feed") as fetch:
+            fetch.side_effect = [SimpleNamespace(json=lambda: {"content": [listing]}),
+                                 SimpleNamespace(json=lambda: detail)]
+            jobs, errors = ingest.ingest([feed], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual(len(jobs), 1)
+        self.assertIn("Experience with Python", jobs[0].description)
+        self.assertTrue(fetch.call_args.args[0].endswith("/postings/123"))
 
     def test_curated_feed_uses_only_active_target_season(self):
         item = {"title": "Software Engineer Intern", "company_name": "Example",
@@ -173,7 +210,7 @@ class PipelineTests(unittest.TestCase):
         self.assertLess(tracker.index("Aardvark"), tracker.index("Beta"))
         self.assertIn("- [x] 2026-04-01", tracker)
 
-    def test_incremental_tracker_excludes_known_undated_and_pre_cutoff_jobs(self):
+    def test_incremental_tracker_keeps_unseen_undated_jobs_and_excludes_stale_jobs(self):
         def job(company, date):
             return ingest.make_job("Summer 2027 Software Engineer Intern", company,
                                    "Boston, MA", URL + "/" + company, JD, date)
@@ -195,10 +232,10 @@ class PipelineTests(unittest.TestCase):
                                         "JOB_TRACKER_PATH": str(snapshot),
                                         "JOB_TRACKER_SINCE": "2027-01-10"}):
             output = orchestrator.run(args, self.directory / "state.json")
-        self.assertEqual(output["matched"], 1)
+        self.assertEqual(output["matched"], 2)
         self.assertEqual(output["listings"][0]["url"], recent.url)
         inbox = json.loads((self.directory / "artifacts/tracker-input.json").read_text())
-        self.assertEqual([row["url"] for row in inbox], [recent.url])
+        self.assertEqual([row["url"] for row in inbox], [recent.url, URL + "/Undated"])
 
     def test_sheets_inserts_new_jobs_at_the_top_and_preserves_edits(self):
         from unittest.mock import Mock

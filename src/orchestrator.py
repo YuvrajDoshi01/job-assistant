@@ -75,6 +75,12 @@ def run(args, state_path):
     feeds = input_json("JOB_ASSISTANT_FEEDS_JSON", "config/feeds.json")
     if os.environ.get("JOB_ASSISTANT_FEEDS_JSON"):
         feeds = read(ROOT / "config/feeds.json") + feeds
+    if os.environ.get("JOB_BOARD_ALERTS_JSON"):
+        try:
+            alerts = json.loads(os.environ["JOB_BOARD_ALERTS_JSON"])
+        except json.JSONDecodeError:
+            raise ConfigurationError("job_board_alerts must contain a JSON array") from None
+        feeds = [{"type": "board_alerts", "listings": alerts}, *feeds]
     links_only = getattr(args, "links_only", False)
     seen_for_ingest = seen
     if links_only:

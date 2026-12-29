@@ -5,7 +5,7 @@
     "seasons": ["Summer 2027", "Fall 2027"]
   },
   {
-    "type": "greenhouse_directory",
+    "type": "ats_directory",
     "url": "https://raw.githubusercontent.com/storesignalhq/ats-job-boards/main/boards.csv"
   }
 ]
