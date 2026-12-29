@@ -5,6 +5,8 @@ from email.utils import parsedate_to_datetime
 import os
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from html import unescape
 import re
 from dataclasses import dataclass
@@ -21,7 +23,11 @@ ENDPOINTS = {
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{}",
     "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{}/postings?country=us&limit=100",
 }
-DIRECTORY_BATCHES = {"greenhouse": 64, "ashby": 8, "lever": 4, "smartrecruiters": 4}
+DIRECTORY_BATCHES = {"ashby": 8, "lever": 4, "smartrecruiters": 4}
+GREENHOUSE_SHARDS = 4
+GREENHOUSE_WORKERS = 12
+GREENHOUSE_REQUESTS_PER_SECOND = 6
+GREENHOUSE_SCAN_SECONDS = 320
 BOARD_JOBS = {
     "app.ripplematch.com": r"/v2/public/job/[A-Za-z0-9-]+",
     "wellfound.com": r"/jobs/\d+(?:-[^/]+)?",
@@ -264,8 +270,10 @@ def make_job(title, company, location, url, markup, posted_at=None, listing_seas
                digest(identity), digest(url), posting_date(posted_at), job_season)
 
 
-def directory_boards(text, run_number, batches):
+def directory_boards(text, run_number, batches, *, greenhouse_shards=0):
     boards = {kind: {} for kind in batches}
+    if greenhouse_shards:
+        boards["greenhouse"] = {}
     for row in csv.DictReader(text.splitlines()):
         kind, slug = row["ats"], row["slug"]
         if kind in boards and re.fullmatch(r"[A-Za-z0-9_-]+", slug):
@@ -281,6 +289,12 @@ def directory_boards(text, run_number, batches):
         for offset in range(min(len(ordered), batch_size)):
             slug, company = boards[kind][ordered[(start + offset) % len(ordered)]]
             yield {"type": kind, "company": company, "board": slug, "timeout": 5}
+    if greenhouse_shards:
+        slot = (run_number - 1) % greenhouse_shards
+        greenhouse = boards["greenhouse"]
+        for key in sorted(greenhouse)[slot::greenhouse_shards]:
+            slug, company = greenhouse[key]
+            yield {"type": "greenhouse", "company": company, "board": slug, "timeout": 5}
 
 
 def board_alert_records(listings):
@@ -319,7 +333,11 @@ def error_label(error):
 
 
 def fetch_feed(url, timeout, feed):
-    for attempt in range(4):
+    pace = feed.get("_pace")
+    attempts = 2 if pace else 4
+    for attempt in range(attempts):
+        if pace:
+            pace.reserve()
         try:
             response = requests.get(url, timeout=timeout)
             response.raise_for_status()
@@ -331,7 +349,7 @@ def fetch_feed(url, timeout, feed):
                 else isinstance(error, (requests.Timeout, requests.ConnectionError))
                 and not isinstance(error, requests.exceptions.SSLError)
             )
-            if not transient or attempt == 3:
+            if not transient:
                 raise
             delay = 2 ** attempt
             if response is not None and response.headers.get("Retry-After"):
@@ -347,11 +365,15 @@ def fetch_feed(url, timeout, feed):
                     delay = max(delay, wait)
                 except (ValueError, TypeError, OverflowError):
                     pass
-            if delay > 30:
+            limited = response is not None and response.status_code == 429
+            if pace and limited:
+                pace.backoff(delay)
+            if delay > 30 or attempt + 1 == attempts:
                 raise
-            LOGGER.warning("%s: %s; retry %d/3 in %.1fs", feed_label(feed), error_label(error),
-                           attempt + 1, delay)
-            time.sleep(delay)
+            LOGGER.warning("%s: %s; retry %d/%d in %.1fs", feed_label(feed), error_label(error),
+                           attempt + 1, attempts - 1, delay)
+            if not (pace and limited):
+                time.sleep(delay)
 
 
 def records(feed):
@@ -445,60 +467,134 @@ def records(feed):
         raise ValueError("Unknown feed type")
 
 
+class GreenhouseDeferred(Exception):
+    pass
+
+
+class GreenhousePacer:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.next_request = 0
+        self.lock = Lock()
+        self.stopped = False
+
+    def reserve(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                if self.stopped or max(now, self.next_request) + 5 > self.deadline:
+                    raise GreenhouseDeferred
+                delay = self.next_request - now
+                if delay <= 0:
+                    self.next_request = now + 1 / GREENHOUSE_REQUESTS_PER_SECOND
+                    return
+            time.sleep(min(delay, 1))
+
+    def backoff(self, delay):
+        with self.lock:
+            if delay > 30:
+                self.stopped = True
+            else:
+                self.next_request = max(self.next_request, time.monotonic() + max(delay, 15))
+
+
+def scan_source(source, now, eastern, posted_today, *, is_directory=False):
+    jobs, errors = [], 0
+    try:
+        for record in records(source):
+            if posted_today:
+                published = posting_date(record[5]) if len(record) > 5 else None
+                if published:
+                    instant = datetime.fromisoformat(published)
+                    if instant > now or instant.astimezone(eastern).date() != now.astimezone(eastern).date():
+                        continue
+            try:
+                job = make_job(*record, us_remote=source.get("us_remote", False),
+                               season=source.get("season", ""))
+            except (ValueError, TypeError, AttributeError) as error:
+                LOGGER.warning("%s: posting skipped (%s)", feed_label(source), error_label(error))
+                errors += 1
+                continue
+            if job:
+                jobs.append(job)
+    except GreenhouseDeferred:
+        return jobs, errors, "deferred"
+    except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if is_directory and status in {404, 410}:
+            return jobs, errors, "unavailable"
+        LOGGER.warning("%s: feed failed (%s)", feed_label(source), error_label(error))
+        return jobs, errors + 1, "limited" if status == 429 else "failed"
+    return jobs, errors, "succeeded"
+
+
 def ingest(feeds, seen, limit, *, diagnostics=None):
     jobs, errors = [], 0
     eastern = ZoneInfo("America/New_York")
     now = datetime.now(timezone.utc)
     posted_today = os.environ.get("JOB_POSTED_TODAY") == "true"
-    today = now.astimezone(eastern).date()
     completed = 0
     if diagnostics is not None:
         diagnostics["feed_sources_succeeded"] = 0
     if limit == 0:
         return jobs, errors
+    run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or (now.timestamp() // 900))
+    seconds = int(os.environ.get("RUN_TIMEOUT_SEC") or "420")
+    deadline = time.monotonic() + min(GREENHOUSE_SCAN_SECONDS, max(0, seconds - 35))
     for feed in feeds:
+        is_directory = feed.get("type") in {"greenhouse_directory", "ats_directory"}
+        greenhouse = []
         try:
-            is_directory = feed.get("type") in {"greenhouse_directory", "ats_directory"}
             if is_directory:
                 directory = fetch_feed(feed["url"], 15, feed)
-                run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or
-                                 (datetime.now(timezone.utc).timestamp() // 900))
-                batches = DIRECTORY_BATCHES if feed["type"] == "ats_directory" else {"greenhouse": 64}
-                sources = directory_boards(directory.text, run_number, batches)
+                hourly = feed["type"] == "ats_directory"
+                batches = DIRECTORY_BATCHES if hourly else {"greenhouse": 64}
+                sources = list(directory_boards(directory.text, run_number, batches,
+                                                greenhouse_shards=GREENHOUSE_SHARDS if hourly else 0))
+                if hourly:
+                    greenhouse = [source for source in sources if source["type"] == "greenhouse"]
+                    sources = [source for source in sources if source["type"] != "greenhouse"]
             else:
                 sources = [feed]
-            throttled = set()
-            for source in sources:
-                if source.get("type") in throttled:
-                    continue
-                try:
-                    for record in records(source):
-                        if posted_today:
-                            published = posting_date(record[5]) if len(record) > 5 else None
-                            if published:
-                                instant = datetime.fromisoformat(published)
-                                if instant > now or instant.astimezone(eastern).date() != today:
-                                    continue
-                        try:
-                            job = make_job(*record, us_remote=source.get("us_remote", False),
-                                           season=source.get("season", ""))
-                        except (ValueError, TypeError, AttributeError) as error:
-                            LOGGER.warning("%s: posting skipped (%s)", feed_label(source), error_label(error))
-                            errors += 1
-                            continue
-                        if job:
-                            jobs.append(job)
-                    completed += 1
-                except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
-                    status = getattr(getattr(error, "response", None), "status_code", None)
-                    if not (is_directory and status in {404, 410}):
-                        errors += 1
-                        LOGGER.warning("%s: feed failed (%s)", feed_label(source), error_label(error))
-                    if is_directory and status == 429:
-                        throttled.add(source["type"])
-        except (requests.RequestException, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
             errors += 1
             LOGGER.warning("%s: feed discovery failed (%s)", feed_label(feed), error_label(error))
+            continue
+
+        throttled = set()
+        for source in sources:
+            if source.get("type") in throttled:
+                continue
+            found, failures, outcome = scan_source(source, now, eastern, posted_today,
+                                                   is_directory=is_directory)
+            jobs.extend(found)
+            errors += failures
+            completed += outcome == "succeeded"
+            if is_directory and outcome == "limited":
+                throttled.add(source["type"])
+
+        if greenhouse:
+            pace = GreenhousePacer(deadline)
+            stats = {"scheduled": len(greenhouse), "succeeded": 0, "unavailable": 0,
+                     "failed": 0, "deferred": 0}
+
+            def scan_board(source):
+                return scan_source({**source, "_pace": pace}, now, eastern, posted_today, is_directory=True)
+
+            with ThreadPoolExecutor(max_workers=GREENHOUSE_WORKERS) as pool:
+                for found, failures, outcome in pool.map(scan_board, greenhouse):
+                    jobs.extend(found)
+                    errors += failures
+                    completed += outcome == "succeeded"
+                    stats["failed" if outcome == "limited" else outcome] += 1
+            if stats["deferred"]:
+                LOGGER.warning("Greenhouse batch deferred %d board(s) after a rate limit or time budget",
+                               stats["deferred"])
+            if diagnostics is not None:
+                diagnostics["greenhouse_batch"] = {
+                    "number": (run_number - 1) % GREENHOUSE_SHARDS + 1,
+                    "total_batches": GREENHOUSE_SHARDS, **stats,
+                }
     if diagnostics is not None:
         diagnostics["feed_sources_succeeded"] = completed
     return select_new(jobs, seen, limit), errors

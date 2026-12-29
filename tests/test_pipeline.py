@@ -102,10 +102,55 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([item["board"] for item in second[:3]], ["board64", "board65", "board00"])
         self.assertEqual(len({item["board"] for item in first + second}), 66)
 
+    def test_four_greenhouse_batches_cover_the_directory_once(self):
+        rows = "ats,slug,company_name\n" + "\n".join(
+            f"greenhouse,firm{i:04d},Firm {i}" for i in range(5591)
+        )
+        batches = [list(ingest.directory_boards(rows, number, {}, greenhouse_shards=4))
+                   for number in range(1, 6)]
+        self.assertEqual([len(batch) for batch in batches[:4]], [1398, 1398, 1398, 1397])
+        board_ids = [board["board"] for batch in batches[:4] for board in batch]
+        self.assertEqual(len(set(board_ids)), 5591)
+        self.assertEqual(batches[0], batches[4])
+
+    def test_greenhouse_rate_limit_pauses_all_workers(self):
+        with patch.object(ingest.time, "monotonic", return_value=100):
+            pace = ingest.GreenhousePacer(deadline=300)
+            pace.reserve()
+            self.assertAlmostEqual(pace.next_request, 100 + 1 / ingest.GREENHOUSE_REQUESTS_PER_SECOND)
+            pace.backoff(25)
+            self.assertEqual(pace.next_request, 125)
+            pace.backoff(120)
+            with self.assertRaises(ingest.GreenhouseDeferred):
+                pace.reserve()
+
+    def test_greenhouse_batch_reports_unavailable_and_deferred(self):
+        directory = SimpleNamespace(
+            text="ats,slug,company_name\n" + "\n".join(
+                f"greenhouse,firm{i},Firm {i}" for i in range(9)
+            )
+        )
+
+        def scan(source, *args, **kwargs):
+            outcome = {"firm0": "succeeded", "firm4": "unavailable", "firm8": "deferred"}
+            return [], 0, outcome[source["board"]]
+
+        with patch.object(ingest, "fetch_feed", return_value=directory), \
+                patch.object(ingest, "scan_source", side_effect=scan), \
+                patch.dict(os.environ, {"GITHUB_RUN_NUMBER": "1"}):
+            diagnostics = {}
+            jobs, errors = ingest.ingest([{"type": "ats_directory", "url": URL}], {}, None,
+                                         diagnostics=diagnostics)
+        self.assertEqual((jobs, errors), ([], 0))
+        self.assertEqual(diagnostics["greenhouse_batch"], {
+            "number": 1, "total_batches": 4, "scheduled": 3, "succeeded": 1,
+            "unavailable": 1, "failed": 0, "deferred": 1,
+        })
+
     def test_ats_rotation_and_board_alerts_use_the_existing_filters(self):
         csv_data = ("ats,slug,company_name\nashby,Startup,Startup\nlever,Example,Example\n"
                     "smartrecruiters,BoschGroup,Bosch\nother,skip,Skip\n")
-        boards = list(ingest.directory_boards(csv_data, 1, ingest.DIRECTORY_BATCHES))
+        boards = list(ingest.directory_boards(csv_data, 1, ingest.DIRECTORY_BATCHES, greenhouse_shards=4))
         self.assertEqual([(board["type"], board["board"]) for board in boards],
                          [("ashby", "Startup"), ("lever", "Example"),
                           ("smartrecruiters", "BoschGroup")])

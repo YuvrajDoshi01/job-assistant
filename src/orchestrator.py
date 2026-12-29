@@ -102,6 +102,14 @@ def run(args, state_path):
     summary = {"matched": len(jobs), "feed_errors": feed_errors, **ingest_diagnostics, "llm_calls": 0, "jobs": []}
     if args.ingest_only:
         return summary
+    batch = ingest_diagnostics.get("greenhouse_batch")
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if batch and summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as stream:
+            stream.write(f"## Greenhouse batch {batch['number']}/{batch['total_batches']}\n\n")
+            for key in ("scheduled", "succeeded", "unavailable", "failed", "deferred"):
+                stream.write(f"- {key.capitalize()}: {batch[key]}\n")
+            stream.write("\n")
     if os.getenv("GITHUB_STEP_SUMMARY") or links_only:
         summary["listings"] = report_matches(jobs)
     if links_only:
