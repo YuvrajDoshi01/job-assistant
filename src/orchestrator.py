@@ -81,6 +81,8 @@ def run(args, state_path):
         except json.JSONDecodeError:
             raise ConfigurationError("job_board_alerts must contain a JSON array") from None
         feeds = [{"type": "board_alerts", "listings": alerts}, *feeds]
+    if os.environ.get("JOB_SCAN_MODE") == "quick":
+        feeds = [feed for feed in feeds if feed.get("type") not in {"ats_directory", "greenhouse_directory"}]
     links_only = getattr(args, "links_only", False)
     seen_for_ingest = seen
     if links_only:

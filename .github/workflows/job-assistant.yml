@@ -2,9 +2,26 @@ name: Job assistant
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: "7 1-5,7-11,13-17,19-23 * * *"
+    - cron: "7 0 * * *"
+    - cron: "7 6 * * *"
+    - cron: "7 12 * * *"
+    - cron: "7 18 * * *"
   workflow_dispatch:
     inputs:
+      scan_mode:
+        description: "Quick feeds or a full scan with one Greenhouse batch"
+        type: choice
+        options: [quick, full]
+        default: quick
+      greenhouse_batch:
+        description: "Optional Greenhouse batch number (1–4) for a full scan"
+        type: string
+        required: false
+      sync_sheet:
+        description: "Retry Sheets sync even if there are no new jobs"
+        type: boolean
+        default: false
       job_board_alerts:
         description: "Optional JSON array of RippleMatch or Wellfound public job alerts"
         required: false
@@ -23,6 +40,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       tracker_artifact: ${{ steps.tracker-input.outputs.artifact-id }}
+      scan_mode: ${{ steps.scan.outputs.mode }}
     env:
       DRY_RUN_SUBMIT: "true"
       MAX_NEW_JOBS_PER_RUN: "5"
@@ -50,10 +68,37 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Select scan
+        id: scan
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          SCAN_MODE: ${{ inputs.scan_mode }}
+          BATCH: ${{ inputs.greenhouse_batch }}
+        run: |
+          mode=quick
+          batch=
+          case "$SCHEDULE" in
+            "7 0 * * *") mode=full; batch=1 ;;
+            "7 6 * * *") mode=full; batch=2 ;;
+            "7 12 * * *") mode=full; batch=3 ;;
+            "7 18 * * *") mode=full; batch=4 ;;
+            "") mode=${SCAN_MODE:-quick}; batch=$BATCH ;;
+          esac
+          if [[ -n "$batch" && ! "$batch" =~ ^[1-4]$ ]]; then
+            echo "::error::Greenhouse batch must be between 1 and 4"
+            exit 1
+          fi
+          printf 'mode=%s\nbatch=%s\n' "$mode" "$batch" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
         run: |
-          python -m pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+          if [ -n "$LOCAL_BASE_RESUME$GOOGLE_DOC_ID$QUANT_BASE_RESUME" ]; then
+            python -m pip install -r requirements.txt
+            if python -c 'import json, os; from pathlib import Path; profile = os.getenv("JOB_PROFILE_JSON") or Path("config/profile.json").read_text(); raise SystemExit(not bool(json.loads(profile).get("portals")))'; then
+              python -m playwright install --with-deps chromium
+            fi
+          else
+            python -m pip install -r requirements-scan.txt
+          fi
       - name: Restore deduplication state
         uses: actions/cache/restore@v4
         with:
@@ -69,6 +114,8 @@ jobs:
           persist-credentials: false
       - name: Prepare drafts
         env:
+          JOB_SCAN_MODE: ${{ steps.scan.outputs.mode }}
+          GREENHOUSE_BATCH_NUMBER: ${{ steps.scan.outputs.batch }}
           JOB_TRACKER_ENABLED: ${{ github.event.repository.private }}
           JOB_TRACKER_PATH: tracker-snapshot/JOB_TRACKER.md
           JOB_TRACKER_SINCE: "2026-12-23T16:08:16+00:00"
@@ -137,14 +184,14 @@ jobs:
           path: tracker-input
       - name: Update the job-tracker branch
         run: |
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-scan.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python src/job_tracker.py --publish tracker-input/tracker-input.json
 
   sheets:
     needs: [draft, tracker]
-    if: ${{ always() && github.event.repository.private && vars.JOB_SHEET_ID != '' && (needs.tracker.result == 'success' || needs.tracker.result == 'skipped') }}
+    if: ${{ always() && github.event.repository.private && vars.JOB_SHEET_ID != '' && (needs.tracker.result == 'success' || (needs.tracker.result == 'skipped' && (needs.draft.outputs.scan_mode == 'full' || github.event_name == 'workflow_dispatch' && inputs.sync_sheet))) }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -167,5 +214,5 @@ jobs:
           JOB_SHEET_ID: ${{ vars.JOB_SHEET_ID }}
           GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON }}
         run: |
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-scan.txt "google-auth>=2.35,<3"
           python src/sync_sheets.py sheets-tracker/JOB_TRACKER.md

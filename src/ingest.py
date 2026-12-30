@@ -270,7 +270,7 @@ def make_job(title, company, location, url, markup, posted_at=None, listing_seas
                digest(identity), digest(url), posting_date(posted_at), job_season)
 
 
-def directory_boards(text, run_number, batches, *, greenhouse_shards=0):
+def directory_boards(text, run_number, batches, *, greenhouse_shards=0, greenhouse_batch_number=None):
     boards = {kind: {} for kind in batches}
     if greenhouse_shards:
         boards["greenhouse"] = {}
@@ -290,7 +290,7 @@ def directory_boards(text, run_number, batches, *, greenhouse_shards=0):
             slug, company = boards[kind][ordered[(start + offset) % len(ordered)]]
             yield {"type": kind, "company": company, "board": slug, "timeout": 5}
     if greenhouse_shards:
-        slot = (run_number - 1) % greenhouse_shards
+        slot = ((greenhouse_batch_number or run_number) - 1) % greenhouse_shards
         greenhouse = boards["greenhouse"]
         for key in sorted(greenhouse)[slot::greenhouse_shards]:
             slug, company = greenhouse[key]
@@ -557,8 +557,14 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                 directory = fetch_feed(feed["url"], 15, feed)
                 hourly = feed["type"] == "ats_directory"
                 batches = DIRECTORY_BATCHES if hourly else {"greenhouse": 64}
-                sources = list(directory_boards(directory.text, run_number, batches,
-                                                greenhouse_shards=GREENHOUSE_SHARDS if hourly else 0))
+                explicit_batch = os.environ.get("GREENHOUSE_BATCH_NUMBER")
+                batch_number = int(explicit_batch or run_number)
+                directory_run = int(now.timestamp() // (6 * 3600)) if explicit_batch else run_number
+                sources = list(directory_boards(
+                    directory.text, directory_run, batches,
+                    greenhouse_shards=GREENHOUSE_SHARDS if hourly else 0,
+                    greenhouse_batch_number=batch_number,
+                ))
                 if hourly:
                     greenhouse = [source for source in sources if source["type"] == "greenhouse"]
                     sources = [source for source in sources if source["type"] != "greenhouse"]
@@ -600,7 +606,7 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                                stats["deferred"])
             if diagnostics is not None:
                 diagnostics["greenhouse_batch"] = {
-                    "number": (run_number - 1) % GREENHOUSE_SHARDS + 1,
+                    "number": (batch_number - 1) % GREENHOUSE_SHARDS + 1,
                     "total_batches": GREENHOUSE_SHARDS, **stats,
                     "rate_limits": pace.rate_limits, "final_requests_per_second": pace.requests_per_second,
                 }

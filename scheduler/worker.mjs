@@ -5,8 +5,11 @@ export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) 
   if (!token) throw new Error("Missing GITHUB_WORKFLOW_TOKEN secret");
 
   const slot = new Date(scheduledTime);
-  const offset = (slot.getUTCMinutes() - 7 + 60) % 15;
-  slot.setUTCMinutes(slot.getUTCMinutes() - offset, 0, 0);
+  slot.setUTCMinutes(7, 0, 0);
+  const hour = slot.getUTCHours();
+  const inputs = hour % 6 === 0
+    ? { scan_mode: "full", greenhouse_batch: String(hour / 6 + 1) }
+    : { scan_mode: "quick" };
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
@@ -26,7 +29,7 @@ export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) 
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
     redirect: "manual",
-    body: JSON.stringify({ ref: "main" }),
+    body: JSON.stringify({ ref: "main", inputs }),
   });
   if (!dispatch.ok) throw new Error(`GitHub dispatch returned HTTP ${dispatch.status}`);
   return "GitHub accepted a new workflow run";
@@ -34,6 +37,7 @@ export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) 
 
 export default {
   async scheduled(controller, env) {
+    if (new Date(controller.scheduledTime).getUTCMinutes() !== 12) return;
     console.log(await dispatchIfMissing(env.GITHUB_WORKFLOW_TOKEN, controller.scheduledTime));
   },
 };

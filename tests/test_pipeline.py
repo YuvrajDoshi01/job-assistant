@@ -106,6 +106,29 @@ class PipelineTests(unittest.TestCase):
                 ["2026-09-29T02:51:15+00:00", "2026-12-29T00:00:00+00:00", None],
             )
 
+    def test_quick_scan_keeps_direct_feeds_and_skips_only_the_directories(self):
+        fast = {"type": "simplify", "url": URL}
+        pinned = {"type": "greenhouse", "board": "pinned", "company": "Pinned"}
+        directory = {"type": "ats_directory", "url": URL}
+        args = argparse.Namespace(ingest_only=True, no_sync=True, links_only=False)
+        with patch.object(orchestrator, "input_json", return_value=[fast, directory, pinned]), \
+                patch.object(orchestrator, "ingest", return_value=([], 0)) as ingest_jobs, \
+                patch.dict(os.environ, {"JOB_SCAN_MODE": "quick"}):
+            orchestrator.run(args, self.directory / "state.json")
+        self.assertEqual(ingest_jobs.call_args.args[0], [fast, pinned])
+
+    def test_explicit_greenhouse_batch_keeps_other_ats_rotating(self):
+        csv_data = "ats,slug,company_name\n" + "\n".join(
+            f"{kind},{kind}{i:02},Company {i}" for kind in ("greenhouse", "ashby") for i in range(10)
+        )
+        first = list(ingest.directory_boards(csv_data, 1, {"ashby": 2}, greenhouse_shards=4,
+                                            greenhouse_batch_number=3))
+        second = list(ingest.directory_boards(csv_data, 2, {"ashby": 2}, greenhouse_shards=4,
+                                             greenhouse_batch_number=3))
+        self.assertNotEqual(first[:2], second[:2])
+        self.assertEqual(first[2:], second[2:])
+        self.assertEqual([item["board"] for item in first[2:]], ["greenhouse02", "greenhouse06"])
+
     def test_board_directory_rotates_and_deduplicates(self):
         csv_data = "ats,slug,company_name\n" + "\n".join(
             f"greenhouse,board{i:02},Company {i}" for i in range(66)
