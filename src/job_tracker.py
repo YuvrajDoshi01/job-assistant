@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 import tempfile
+from itertools import combinations
 from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZipFile
@@ -19,6 +20,8 @@ applying. Keep checked rows in this file to preserve your application history.
 ## Listings
 """
 POSTED = re.compile(r"<!-- posted:([^>]+) -->")
+FIELD_SEPARATOR = " · "
+FIELD_SEPARATOR_ENTITY = " &#183; "
 IDENTITY = re.compile(r"<!-- job:([a-f0-9]{64}) url:([a-f0-9]{64}) -->")
 
 
@@ -33,6 +36,29 @@ def listing_identity(company, title, location, url):
     return job_id, digest(canonical_url(url))
 
 
+def listing_fields(label, url, job_id):
+    # The first separator always follows the tracker-generated date label.
+    _, _, description = label.partition(FIELD_SEPARATOR)
+    parts = [
+        re.sub(r"\\([\\*_{}\[\]()<>!#&])", r"\1",
+               part.replace(FIELD_SEPARATOR_ENTITY, FIELD_SEPARATOR))
+        for part in description.split(FIELD_SEPARATOR)
+    ]
+    if len(parts) == 3:
+        return parts
+
+    # Older rows could also contain unescaped separators inside field values.
+    # Match against the stored identity hash to split them accurately.
+    for company_end, role_end in combinations(range(1, len(parts)), 2):
+        fields = tuple(
+            FIELD_SEPARATOR.join(group)
+            for group in (parts[:company_end], parts[company_end:role_end], parts[role_end:])
+        )
+        if listing_identity(*fields, url)[0] == job_id:
+            return fields
+    raise ValueError("Could not determine the company, role, and location")
+
+
 def select_untracked(jobs, current, since):
     cutoff = posting_date(since)
     if cutoff is None:
@@ -43,7 +69,7 @@ def select_untracked(jobs, current, since):
         if job.posted_at and job.season != FALL_2027 and job.posted_at <= cutoff:
             continue
         job_id, url_id = listing_identity(job.company, job.title, job.location, job.url)
-        if url_id not in known_urls and (not job.posted_at or job_id not in known_jobs):
+        if url_id not in known_urls:
             selected.append(job)
             known_jobs.add(job_id)
             known_urls.add(url_id)
@@ -57,13 +83,17 @@ def merge(current, listings):
     for listing in listings:
         url = canonical_url(listing["url"])
         fields = ("company", "title", "location")
-        parts = [" ".join(listing[key].split()) for key in fields]
+        parts = [" ".join(str(listing[key]).split()) for key in fields]
         job_id, url_id = listing_identity(*parts, url)
         posted = posting_date(listing.get("posted_at"))
-        if url_id in known_urls or (posted and job_id in known_jobs):
+        if url_id in known_urls:
             continue
-        label = " · ".join(parts)
-        label = re.sub(r'([\\*_{}\[\]()<>!#&])', r'\\\1', label)
+        escaped = [
+            re.sub(r'([\\*_{}\[\]()<>!#&])', r'\\\1', part)
+            .replace(FIELD_SEPARATOR, FIELD_SEPARATOR_ENTITY)
+            for part in parts
+        ]
+        label = FIELD_SEPARATOR.join(escaped)
         target = quote(url, safe=":/?=&%+@,;~-")
         display_date = posted[:10] if posted else "Posting date unavailable"
         date_marker = f" <!-- posted:{posted} -->" if posted else ""
@@ -128,11 +158,14 @@ def publish(listings):
                 write(path, updated)
                 git("add", path.name, cwd=worktree)
                 git("commit", "-m", "Update application checklist", cwd=worktree)
-                if git("push", "origin", f"HEAD:{ref}", cwd=worktree, check=False).returncode == 0:
+                push = git("push", "origin", f"HEAD:{ref}", cwd=worktree, check=False)
+                if push.returncode == 0:
                     return added
+                last_error = (push.stderr or push.stdout).strip()
             finally:
                 git("worktree", "remove", "--force", str(worktree))
-    raise RuntimeError("Could not update the job tracker branch after three attempts")
+    detail = f": {last_error}" if last_error else ""
+    raise RuntimeError(f"Could not update the job tracker branch after three attempts{detail}")
 
 
 def main():

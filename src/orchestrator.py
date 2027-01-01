@@ -73,6 +73,8 @@ def run(args, state_path):
             f"column {error.colno}."
         ) from None
     feeds = input_json("JOB_ASSISTANT_FEEDS_JSON", "config/feeds.json")
+    if not isinstance(feeds, list):
+        raise ConfigurationError("JOB_ASSISTANT_FEEDS_JSON must be a JSON array")
     if os.environ.get("JOB_ASSISTANT_FEEDS_JSON"):
         feeds = read(ROOT / "config/feeds.json") + feeds
     if os.environ.get("JOB_BOARD_ALERTS_JSON"):
@@ -80,6 +82,8 @@ def run(args, state_path):
             alerts = json.loads(os.environ["JOB_BOARD_ALERTS_JSON"])
         except json.JSONDecodeError:
             raise ConfigurationError("job_board_alerts must contain a JSON array") from None
+        if not isinstance(alerts, list):
+            raise ConfigurationError("job_board_alerts must contain a JSON array")
         feeds = [{"type": "board_alerts", "listings": alerts}, *feeds]
     links_only = getattr(args, "links_only", False)
     seen_for_ingest = seen
@@ -180,6 +184,20 @@ def run(args, state_path):
     return summary
 
 
+def run_failed(summary):
+    if any("error" in item for item in summary["jobs"]):
+        return True
+    if not summary.get("feed_errors"):
+        return False
+    if not summary.get("feed_sources_succeeded", 0):
+        return True
+    if summary.get("top_level_failures", 0) > 0:
+        return True
+    checked = summary.get("boards_checked", 0)
+    failed = summary.get("boards_failed", 0)
+    return failed > 2 and failed * 10 >= checked
+
+
 def main():
     parser = argparse.ArgumentParser(description="Prepare Summer 2027 job application drafts")
     parser.add_argument("--ingest-only", action="store_true", help="Count new eligible postings")
@@ -201,13 +219,13 @@ def main():
             counts = {key: value for key, value in summary.items() if key not in {"jobs", "listings"}}
             print(dump({**counts, "jobs": len(summary["jobs"]),
                         "job_errors": sum("error" in item for item in summary["jobs"])}))
-            if not args.ingest_only and (summary["matched"] or summary["feed_errors"]):
+            failed = run_failed(summary)
+            if not args.ingest_only and (summary["matched"] or failed):
                 notify(summary)
-            all_feeds_failed = summary["feed_errors"] and not summary.get("feed_sources_succeeded", 0)
-            if summary["feed_errors"] and not all_feeds_failed:
-                print(f"::warning::{summary['feed_errors']} feed error(s); "
-                      f"{summary['feed_sources_succeeded']} source(s) completed.")
-            return int(bool(all_feeds_failed or any("error" in item for item in summary["jobs"])))
+            if summary["feed_errors"] and not failed:
+                print(f"::warning::{summary['feed_errors']} partial feed error(s); "
+                      f"{summary.get('feed_sources_succeeded', 0)} source(s) completed.")
+            return int(failed)
     except ConfigurationError as error:
         print(f"Run failed. {error}", file=sys.stderr)
         return 1

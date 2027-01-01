@@ -33,7 +33,19 @@ BOARD_JOBS = {
     "wellfound.com": r"/jobs/\d+(?:-[^/]+)?",
     "www.wellfound.com": r"/jobs/\d+(?:-[^/]+)?",
 }
-US_CITIES = re.compile(r"\b(?:NYC|New York City|San Francisco|Seattle|Chicago|Boston)\b|^SF$", re.I)
+US_CITIES = re.compile(
+    r"\b(?:NYC|New York City|New York|San Francisco|Bay Area|Seattle|Chicago|Boston|"
+    r"Austin|Los Angeles|San Jose|Mountain View|Palo Alto|Menlo Park|Sunnyvale|"
+    r"Santa Clara|Cupertino|Redwood City|San Mateo|San Diego|Sacramento|Denver|"
+    r"Boulder|Salt Lake City|Atlanta|Dallas|Houston|Plano|Raleigh|Chapel Hill|"
+    r"Research Triangle|Charlotte|Pittsburgh|Philadelphia|Baltimore|Washington,?\s*D\.?C\.?|"
+    r"Arlington|McLean|Jersey City|Hoboken|Stamford|Greenwich|Minneapolis|Detroit|"
+    r"Ann Arbor|Madison|Columbus|Indianapolis|Nashville|Miami|Tampa|Orlando|Phoenix|"
+    r"Scottsdale|Tempe|Portland|Provo|Omaha|St\.?\s*Louis|Kansas City|Las Vegas|"
+    r"Wilmington|Beaverton|Bethesda|Bellevue|Redmond|Kirkland|Culver City|Irvine|"
+    r"Santa Monica|Burbank|Oakland|Berkeley|Emeryville|Pleasanton|Fremont|SF|LA|DC)\b",
+    re.I,
+)
 TRACKING = {"source", "ref", "referrer", "gh_src", "lever-source", "fbclid", "gclid"}
 STATES = (
     "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|"
@@ -49,13 +61,41 @@ STATE_CODES = (
 ).replace(" ", "|")
 US = re.compile(r"\b(?:United States|USA|U\.S\.?|US|Washington,?\s*D\.?C\.?)\b", re.I)
 US_STATE = re.compile(rf"(?:,\s*|\s-\s)(?:(?i:{STATES})|{STATE_CODES})\b")
+FOREIGN_COUNTRY = re.compile(
+    r"\b(?:Canada|United Kingdom|UK|Great Britain|England|Scotland|Ireland|France|Germany|"
+    r"Netherlands|Switzerland|Sweden|Norway|Denmark|Finland|Belgium|Austria|Spain|Portugal|"
+    r"Italy|Poland|Czech(?:ia| Republic)?|Romania|Hungary|Greece|Ukraine|Israel|India|China|"
+    r"Hong Kong|Taiwan|Japan|South Korea|Korea|Singapore|Vietnam|Thailand|Malaysia|Indonesia|"
+    r"Philippines|Australia|New Zealand|Brazil|Mexico|Argentina|Colombia|Chile|Peru|South Africa|"
+    r"Nigeria|Egypt|UAE|United Arab Emirates|Saudi Arabia|Turkey|Russia)\b",
+    re.I,
+)
+FOREIGN_CITY_CODE = re.compile(
+    r"\b(?:Toronto|Vancouver|Montreal|Montréal|Ottawa|Waterloo|Calgary|Edmonton|Victoria),\s*CA\b|"
+    r"\b(?:Berlin|Munich|München|Hamburg|Frankfurt|Cologne|Köln|Stuttgart|Düsseldorf),\s*DE\b|"
+    r"\b(?:Bangalore|Bengaluru|Hyderabad|Mumbai|Pune|Chennai|Noida|Gurgaon|Gurugram|Delhi|Kolkata),\s*IN\b|"
+    r"\b(?:Bogot[aá]|Medell[ií]n),\s*CO\b|\bJakarta,\s*ID\b",
+    re.I,
+)
+
+
+def is_us_location(location, us_remote=False):
+    for raw in location.split(";"):
+        item = raw.strip()
+        if not item:
+            continue
+        if us_remote and item.lower() in {"remote", "remote - us"}:
+            return True
+        explicit_us = bool(US.search(item))
+        if not explicit_us and (FOREIGN_COUNTRY.search(item) or FOREIGN_CITY_CODE.search(item)):
+            continue
+        if explicit_us or US_STATE.search(item) or US_CITIES.search(item):
+            return True
+    return False
 SUMMER = re.compile(r"\b(?:summer[\s,-]+(?:of\s+)?2027|2027[\s,-]+summer)\b", re.I)
 COOP = re.compile(r"\bco[\s\-\u2010-\u2014]?op\b", re.I)
 INTERN = re.compile(r"\bintern(?:ship)?s?\b", re.I)
-FALL_ROLE = re.compile(
-    r"\b(?:software (?:engineer(?:ing)?|developer|development)|SWE|"
-    r"(?:quant|quantitative) research(?:er)?)\b", re.I,
-)
+    # Check non-US countries before applying overlapping two-letter US state codes.
 SEASON_SEPARATOR = r"[\s,/\-\u2010-\u2014]+"
 YEAR = r"(?:20\d{2}|['’]\d{2})"
 SEASON_NAME = r"(?:summer|fall|autumn)"
@@ -140,6 +180,8 @@ def canonical_url(value):
 
 
 def lines(markup):
+    if not isinstance(markup, str) or not markup:
+        return []
     soup = BeautifulSoup(unescape(markup) if "&lt;" in markup and "<" not in markup
                          else markup, "html.parser")
     for element in soup.select("nav, footer, header, script, style, button"):
@@ -235,6 +277,12 @@ def greenhouse_description(url, timeout):
 
 def make_job(title, company, location, url, markup, posted_at=None, listing_season="", *,
              us_remote=False, season=""):
+    if not isinstance(title, str) or not isinstance(company, str) or not isinstance(url, str):
+        return None
+    markup = markup if isinstance(markup, str) else ""
+    location = location.strip() if isinstance(location, str) else ""
+    if not location:
+        return None
     coop = COOP.search(title)
     if not (coop or INTERN.search(title)):
         return None
@@ -243,13 +291,13 @@ def make_job(title, company, location, url, markup, posted_at=None, listing_seas
         category = description_category(markup)
     if category is None:
         return None
-    if not (US.search(location) or US_STATE.search(location) or any(
-            US_CITIES.search(item.strip()) for item in location.split(";")) or
-            (us_remote and location.strip().lower() in {"remote", "remote - us"})):
+    if not is_us_location(location, us_remote=us_remote):
         return None
     title_terms = terms(title)
     job_terms = title_terms or terms(listing_season or season) or terms(" ".join(lines(markup)))
-    if ("fall", "2027") in job_terms and coop and FALL_ROLE.search(title):
+    if ("fall", "2027") in job_terms and not any(
+        name == "fall" and year != "2027" for name, year in title_terms
+    ):
         job_season = FALL_2027
         if ("fall", "2027") not in title_terms:
             title += f" ({FALL_2027})"
@@ -372,11 +420,29 @@ def fetch_feed(url, timeout, feed):
                 raise
             LOGGER.warning("%s: %s; retry %d/%d in %.1fs", feed_label(feed), error_label(error),
                            attempt + 1, attempts - 1, delay)
+            if response is not None:
+                response.close()
             if not (pace and limited):
                 time.sleep(delay)
 
 
-def records(feed):
+def in_eastern_window(published, now, eastern):
+    if not published:
+        return True
+    instant = datetime.fromisoformat(published)
+    if instant > now:
+        return False
+    now_eastern = now.astimezone(eastern)
+    posted_date = instant.astimezone(eastern).date()
+    today = now_eastern.date()
+    if posted_date == today:
+        return True
+    # Allow late-evening postings from the prior day during the first hour after midnight EST
+    # so roles published between a batch's last run and midnight aren't dropped.
+    return now_eastern.hour < 1 and (today - posted_date).days == 1
+
+
+def records(feed, *, now=None, eastern=None, posted_today=False):
     kind = feed["type"]
     if kind == "board_alerts":
         yield from board_alert_records(feed["listings"])
@@ -401,12 +467,14 @@ def records(feed):
             if not terms_for_item:
                 continue
             title, url = item["title"], item["url"]
-            location = "; ".join(item["locations"])
+            location = "; ".join(str(loc) for loc in (item.get("locations") or []) if isinstance(loc, str) and loc.strip())
+            published = posting_date(item.get("date_posted"))
+            is_fresh = not (posted_today and now and eastern and not in_eastern_window(published, now, eastern))
             description = ""
-            if (lookups < MAX_DESCRIPTION_LOOKUPS and time.monotonic() < lookup_deadline
+            if (is_fresh and lookups < MAX_DESCRIPTION_LOOKUPS and time.monotonic() < lookup_deadline
                     and title_category(title) is None
                     and ambiguous_role(title)
-                    and (US.search(location) or US_STATE.search(location) or US_CITIES.search(location))
+                    and is_us_location(location)
                     and urlsplit(url).hostname in GREENHOUSE_DETAIL_HOSTS
                     and GREENHOUSE_DETAIL.fullmatch(urlsplit(url).path)):
                 lookups += 1
@@ -418,30 +486,57 @@ def records(feed):
                 yield (title, item["company_name"], location, url, description, item.get("date_posted"), term)
     elif kind == "greenhouse":
         for item in payload["jobs"]:
-            yield item["title"], feed["company"], item["location"]["name"], item["absolute_url"], item.get("content", ""), item.get("first_published")
+            if "internal_job_id" in item and item["internal_job_id"] is None:
+                continue
+            raw_location = item.get("location")
+            location = raw_location.get("name") if isinstance(raw_location, dict) else ""
+            yield (item.get("title"), feed["company"], location or "", item.get("absolute_url"),
+                   item.get("content") or "", item.get("first_published"))
     elif kind == "lever":
         for item in payload:
-            jd = item.get("description", "") + "".join(
-                "<h3>" + section["text"] + "</h3>" + section["content"]
-                for section in item.get("lists", []) if section.get("text")
+            base_desc = item.get("description") or ""
+            sections = item.get("lists") if isinstance(item.get("lists"), list) else []
+            jd = base_desc + "".join(
+                f"<h3>{section['text']}</h3>{section.get('content') or ''}"
+                for section in sections if isinstance(section, dict) and section.get("text")
             )
+            categories = item.get("categories") if isinstance(item.get("categories"), dict) else {}
+            raw_locations = [categories.get("location"), *(categories.get("allLocations") or [])]
+            location = "; ".join(dict.fromkeys(
+                loc.strip() for loc in raw_locations if isinstance(loc, str) and loc.strip()
+            ))
             posted_at = posting_date(item.get("createdAt")) or posting_date(item.get("publishedAt"))
-            yield item["text"], feed["company"], item["categories"].get("location", ""), item["applyUrl"], jd, posted_at
+            yield item.get("text"), feed["company"], location, item.get("applyUrl"), jd, posted_at
     elif kind == "ashby":
         for item in payload["jobs"]:
             if item.get("isListed", True):
-                yield item["title"], feed["company"], item["location"], item["applyUrl"], item.get("descriptionHtml", ""), item.get("publishedAt")
+                raw_locations = []
+                for entry in [item, *(item.get("secondaryLocations") or [])]:
+                    if not isinstance(entry, dict):
+                        continue
+                    postal = (entry.get("address") or {}).get("postalAddress") if isinstance(entry.get("address"), dict) else {}
+                    country = postal.get("addressCountry") if isinstance(postal, dict) else None
+                    parts = [p.strip() for p in (entry.get("location"), country) if isinstance(p, str) and p.strip()]
+                    if parts:
+                        raw_locations.append(", ".join(parts))
+                location = "; ".join(dict.fromkeys(raw_locations))
+                yield (item.get("title"), feed["company"], location, item.get("applyUrl"),
+                       item.get("descriptionHtml") or "", item.get("publishedAt"))
     elif kind == "smartrecruiters":
         looked_up = 0
         for item in payload["content"]:
-            title = item["name"]
+            title = item.get("name") or ""
             if not (INTERN.search(title) or COOP.search(title)):
                 continue
             if title_category(title) is None and not ambiguous_role(title):
                 continue
-            location = item["location"]
+            location = item.get("location") if isinstance(item.get("location"), dict) else {}
             if (location.get("country") or "").lower() != "us":
                 continue
+            if posted_today and now and eastern:
+                published = posting_date(item.get("releasedDate"))
+                if not in_eastern_window(published, now, eastern):
+                    continue
             if looked_up == 4:
                 break
             looked_up += 1
@@ -452,14 +547,17 @@ def records(feed):
                 if error.response is not None and error.response.status_code in {404, 410}:
                     continue
                 raise
-            sections = job.get("jobAd", {}).get("sections", {})
+            ad = job.get("jobAd") if isinstance(job.get("jobAd"), dict) else {}
+            sections = ad.get("sections") if isinstance(ad.get("sections"), dict) else {}
             description = "".join(
-                f"<h2>{section}</h2><div>" + (sections.get(key, {}).get("text") or "") + "</div>"
+                f"<h2>{section}</h2><div>" + ((sections.get(key) or {}).get("text") or "") + "</div>"
                 for key, section in (("jobDescription", "Responsibilities"),
                                      ("qualifications", "Qualifications"))
+                if isinstance(sections.get(key), dict) or sections.get(key) is None
             )
             if job.get("applyUrl"):
-                where = ", ".join(filter(None, (location.get("city"), location.get("region"), "USA")))
+                where = ", ".join(p for p in (location.get("city"), location.get("region"), "USA")
+                                  if isinstance(p, str) and p.strip())
                 yield title, feed["company"], where, job["applyUrl"], description, item.get("releasedDate")
     elif kind == "curated":
         for item in payload:
@@ -509,13 +607,16 @@ class GreenhousePacer:
 def scan_source(source, now, eastern, posted_today, *, is_directory=False):
     jobs, errors = [], 0
     try:
-        for record in records(source):
+        try:
+            iter_records = records(source, now=now, eastern=eastern, posted_today=posted_today)
+        except TypeError:
+            # Allow test patches mocking records(source) with a single argument.
+            iter_records = records(source)
+        for record in iter_records:
             if posted_today:
                 published = posting_date(record[5]) if len(record) > 5 else None
-                if published:
-                    instant = datetime.fromisoformat(published)
-                    if instant > now or instant.astimezone(eastern).date() != now.astimezone(eastern).date():
-                        continue
+                if not in_eastern_window(published, now, eastern):
+                    continue
             try:
                 job = make_job(*record, us_remote=source.get("us_remote", False),
                                season=source.get("season", ""))
@@ -542,6 +643,9 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
     now = datetime.now(timezone.utc)
     posted_today = os.environ.get("JOB_POSTED_TODAY") == "true"
     completed = 0
+    boards_checked = 0
+    boards_failed = 0
+    top_level_failures = 0
     if diagnostics is not None:
         diagnostics["feed_sources_succeeded"] = 0
     if limit == 0:
@@ -572,6 +676,7 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                 sources = [feed]
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
             errors += 1
+            top_level_failures += 1
             LOGGER.warning("%s: feed discovery failed (%s)", feed_label(feed), error_label(error))
             continue
 
@@ -584,6 +689,11 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
             jobs.extend(found)
             errors += failures
             completed += outcome == "succeeded"
+            if is_directory and outcome != "deferred":
+                boards_checked += 1
+                boards_failed += outcome in {"failed", "limited"}
+            elif not is_directory and outcome in {"failed", "limited"}:
+                top_level_failures += 1
             if is_directory and outcome == "limited":
                 throttled.add(source["type"])
 
@@ -600,6 +710,9 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                     jobs.extend(found)
                     errors += failures
                     completed += outcome == "succeeded"
+                    if outcome != "deferred":
+                        boards_checked += 1
+                        boards_failed += outcome in {"failed", "limited"}
                     stats["failed" if outcome == "limited" else outcome] += 1
             if stats["deferred"]:
                 LOGGER.warning("Greenhouse batch deferred %d board(s) after a rate limit or time budget",
@@ -612,6 +725,9 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                 }
     if diagnostics is not None:
         diagnostics["feed_sources_succeeded"] = completed
+        diagnostics["boards_checked"] = boards_checked
+        diagnostics["boards_failed"] = boards_failed
+        diagnostics["top_level_failures"] = top_level_failures
     return select_new(jobs, seen, limit), errors
 
 
@@ -626,7 +742,7 @@ def select_new(jobs, seen, limit):
     candidates = sorted(jobs, key=lambda item: (not item.description, item.company.casefold(), item.title, item.url))
     candidates.sort(key=lambda item: item.posted_at or "", reverse=True)
     for job in candidates:
-        if job.url_hash in urls or (job.posted_at and job.job_hash in hashes):
+        if job.url_hash in urls:
             continue
         selected.append(job)
         urls.add(job.url_hash)

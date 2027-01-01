@@ -353,25 +353,34 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(sync_sheets.sync_missing(session, "sheet_test", rows), 0)
         session.post.assert_not_called()
 
-    def test_fall_2027_coops_reach_the_existing_sheet(self):
+    def test_fall_2027_interns_and_quant_roles_reach_the_existing_sheet(self):
         feed = {"type": "simplify", "seasons": ["Summer 2027", "Fall 2027"], "url": URL}
         listing = {"title": "Software Engineering Co-op", "company_name": "Example",
                    "locations": ["Boston, MA"], "url": URL, "is_visible": True,
                    "active": True, "terms": ["Fall 2027"], "date_posted": 1797638400}
         with patch.object(ingest.requests, "get") as get:
             get.return_value.json.return_value = [
-                listing, {**listing, "title": "Software Engineer Intern", "url": URL + "/intern"},
+                listing,
+                {**listing, "title": "Software Engineer Intern", "url": URL + "/intern"},
                 {**listing, "title": "Quant Developer Co-op", "url": URL + "/quant-dev"},
+                {**listing, "title": "Systematic Trading Intern", "url": URL + "/trading"},
             ]
             jobs, errors = ingest.ingest([feed], {}, None)
         self.assertEqual(errors, 0)
-        self.assertEqual([job.title for job in jobs], ["Software Engineering Co-op (Fall 2027)"])
-        self.assertEqual(jobs, job_tracker.select_untracked(jobs, "", "2026-12-23"))
-        job = jobs[0]
-        tracker, _ = job_tracker.merge("", [{"company": job.company, "title": job.title,
-                                              "location": job.location, "url": job.url,
-                                              "posted_at": job.posted_at}])
-        self.assertEqual(sync_sheets.tracker_rows(tracker)[0][2], job.title)
+        self.assertEqual(
+            {job.title for job in jobs},
+            {
+                "Software Engineering Co-op (Fall 2027)",
+                "Software Engineer Intern (Fall 2027)",
+                "Quant Developer Co-op (Fall 2027)",
+                "Systematic Trading Intern (Fall 2027)",
+            },
+        )
+        self.assertEqual(len(job_tracker.select_untracked(jobs, "", "2026-12-23")), 4)
+        rows = [{"company": job.company, "title": job.title, "location": job.location,
+                 "url": job.url, "posted_at": job.posted_at} for job in jobs]
+        tracker, _ = job_tracker.merge("", rows)
+        self.assertEqual({row[2] for row in sync_sheets.tracker_rows(tracker)}, {job.title for job in jobs})
         self.assertEqual(job_tracker.select_untracked(jobs, tracker, "2026-12-23"), [])
 
         quant = ingest.make_job("2027 Autumn Quantitative Research Co‑op", "Quant Firm",
@@ -518,3 +527,135 @@ class PipelineTests(unittest.TestCase):
                   "screenshot": "draft.png", "reason": "review_required"}
         with self.assertRaises(Exception):
             verify(job, BASE, FACTS, VALID_PATCH, apply_patch(BASE, VALID_PATCH, FACTS), result, output)
+
+    def test_null_ats_fields_and_multi_locations_do_not_crash_or_drop_jobs(self):
+        gh = {"type": "greenhouse", "board": "ex", "company": "Ex"}
+        gh_payload = {"jobs": [
+            {"title": "Summer 2027 Software Engineer Intern", "location": None,
+             "absolute_url": URL + "/1", "content": None, "internal_job_id": 1},
+            {"title": "Summer 2027 Software Engineer Intern", "location": {"name": None},
+             "absolute_url": URL + "/2", "content": None, "internal_job_id": 2},
+            {"title": "Summer 2027 Software Engineer Intern", "location": {"name": "Austin"},
+             "absolute_url": URL + "/3", "content": None, "internal_job_id": 3},
+            {"title": "Summer 2027 Software Engineer Intern", "location": {"name": "Boston, MA"},
+             "absolute_url": URL + "/4", "content": JD, "internal_job_id": None},
+        ]}
+        with patch.object(ingest, "fetch_feed", return_value=SimpleNamespace(json=lambda: gh_payload)):
+            jobs, errors = ingest.ingest([gh], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual([job.url for job in jobs], [URL + "/3"])
+
+        lv = {"type": "lever", "board": "ex", "company": "Ex"}
+        lv_payload = [
+            {"text": "Summer 2027 Software Engineer Intern", "description": None, "lists": None,
+             "categories": {"location": "Toronto, Canada", "allLocations": ["Mountain View"]},
+             "applyUrl": URL + "/lv1"},
+            {"text": "Summer 2027 Quant Intern", "description": None,
+             "lists": [{"text": "Details", "content": None}], "categories": None,
+             "applyUrl": URL + "/lv2"},
+        ]
+        with patch.object(ingest, "fetch_feed", return_value=SimpleNamespace(json=lambda: lv_payload)):
+            jobs, errors = ingest.ingest([lv], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual([job.url for job in jobs], [URL + "/lv1"])
+
+        ash = {"type": "ashby", "board": "ex", "company": "Ex"}
+        ash_payload = {"jobs": [
+            {"title": "Summer 2027 Software Engineer Intern", "location": "Toronto, Canada",
+             "secondaryLocations": [{"location": "Palo Alto", "address": {"postalAddress": {"addressCountry": "US"}}}],
+             "descriptionHtml": None, "applyUrl": URL + "/ash1"},
+            {"title": "Summer 2027 Software Engineer Intern", "location": None,
+             "descriptionHtml": None, "applyUrl": URL + "/ash2"},
+        ]}
+        with patch.object(ingest, "fetch_feed", return_value=SimpleNamespace(json=lambda: ash_payload)):
+            jobs, errors = ingest.ingest([ash], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual([job.url for job in jobs], [URL + "/ash1"])
+
+        sr = {"type": "smartrecruiters", "board": "ex", "company": "Ex"}
+        sr_list = {"content": [{"id": "1", "name": "Summer 2027 Software Engineer Intern",
+                                "location": {"city": "Austin", "region": "TX", "country": "us"},
+                                "releasedDate": "2027-01-01"}]}
+        sr_detail = {"applyUrl": URL + "/sr1", "jobAd": {"sections": {"jobDescription": None, "qualifications": None}}}
+        with patch.object(ingest, "fetch_feed", side_effect=[
+            SimpleNamespace(json=lambda: sr_list),
+            SimpleNamespace(json=lambda: sr_detail),
+        ]):
+            jobs, errors = ingest.ingest([sr], {}, None)
+        self.assertEqual(errors, 0)
+        self.assertEqual([job.url for job in jobs], [URL + "/sr1"])
+
+    def test_us_location_matching_expands_cities_and_rejects_foreign_codes(self):
+        for loc in ("Austin", "Mountain View", "Palo Alto", "San Jose", "Minneapolis",
+                    "Denver", "Atlanta", "Ontario, CA", "Berlin, NH",
+                    "Toronto, Canada; New York, NY", "Jr. Engineer"):
+            with self.subTest(loc=loc):
+                expected = loc != "Jr. Engineer"
+                self.assertEqual(ingest.is_us_location(loc), expected)
+        for loc in ("Toronto, CA", "Berlin, DE", "Bangalore, IN", "Jakarta, ID", "London, UK"):
+            with self.subTest(loc=loc):
+                self.assertFalse(ingest.is_us_location(loc))
+
+    def test_midnight_eastern_window_keeps_late_evening_postings(self):
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        eastern = ZoneInfo("America/New_York")
+        # 2027-01-02 00:15 EST == 2027-01-02 05:15 UTC
+        now = datetime(2027, 1, 2, 5, 15, tzinfo=timezone.utc)
+        self.assertTrue(ingest.in_eastern_window("2027-01-02T04:55:00+00:00", now, eastern))
+        self.assertFalse(ingest.in_eastern_window("2027-01-01T15:00:00+00:00",
+                                                  datetime(2027, 1, 2, 7, 0, tzinfo=timezone.utc), eastern))
+
+    def test_sheets_handles_middle_dot_hyperlink_bad_cells_and_keeps_url_only_dedup(self):
+        listings = [
+            {"company": "Acme · Labs", "title": "SWE · Platform Intern",
+             "location": "Remote · US", "url": URL + "/1", "posted_at": "2027-01-01"},
+            # Same company, title, location, different URL -> MUST both appear in Sheets (#12)
+            {"company": "Acme · Labs", "title": "SWE · Platform Intern",
+             "location": "Remote · US", "url": URL + "/2", "posted_at": "2027-01-01"},
+        ]
+        markdown, added = job_tracker.merge("", listings)
+        # Keep both distinct openings even with identical company/title/location.
+        self.assertEqual(added, 2)
+        self.assertIn(" &#183; ", markdown)
+        legacy = markdown.replace(" &#183; ", " · ")
+        self.assertEqual(sync_sheets.tracker_rows(markdown), sync_sheets.tracker_rows(legacy))
+        self.assertEqual(len(sync_sheets.tracker_rows(markdown)), 2)
+        self.assertEqual(sync_sheets.tracker_rows(markdown)[0][1:4],
+                         ["Acme · Labs", "SWE · Platform Intern", "Remote · US"])
+
+        dup_rows = [
+            ["2027-01-01", "Acme", "SWE Intern", "Boston, MA", URL + "/a", "Not applied", ""],
+            ["2027-01-01", "Acme", "SWE Intern", "Boston, MA", URL + "/b", "Not applied", ""],
+            ["2027-01-01", "Acme", "SWE Intern", "Boston, MA", URL + "/c", "Not applied", ""],
+        ]
+        session = Mock()
+        current = Mock()
+        current.json.return_value = {"values": [
+            sync_sheets.HEADERS,
+            ["2027-01-01", "Acme", "SWE Intern", "Boston, MA", f'=HYPERLINK("{URL}/a","Apply ↗")', "Saved", ""],
+            ["2027-01-01", "Acme", "Manual", "NYC", "TBD", "Saved", ""],
+        ]}
+        metadata = Mock()
+        metadata.json.return_value = {"sheets": [{"properties": {"sheetId": 1, "title": "Jobs"}}]}
+        session.get.side_effect = [current, metadata]
+        self.assertEqual(sync_sheets.sync_missing(session, "sheet_test", dup_rows), 2)
+        self.assertEqual(session.get.call_args_list[0].kwargs["params"], {"valueRenderOption": "FORMULA"})
+
+    def test_run_failed_and_notify_behavior(self):
+        self.assertFalse(orchestrator.run_failed({
+            "feed_errors": 1, "feed_sources_succeeded": 1369,
+            "boards_checked": 1370, "boards_failed": 1, "top_level_failures": 0, "jobs": [],
+        }))
+        self.assertTrue(orchestrator.run_failed({
+            "feed_errors": 1, "feed_sources_succeeded": 1369,
+            "boards_checked": 1370, "boards_failed": 0, "top_level_failures": 1, "jobs": [],
+        }))
+        self.assertTrue(orchestrator.run_failed({
+            "feed_errors": 5, "feed_sources_succeeded": 10,
+            "boards_checked": 15, "boards_failed": 5, "top_level_failures": 0, "jobs": [],
+        }))
+        self.assertTrue(orchestrator.run_failed({
+            "feed_errors": 0, "jobs": [{"error": "RuntimeError"}],
+        }))

@@ -11,33 +11,37 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 
 from ingest import canonical_url
-from job_tracker import IDENTITY, POSTED
+from job_tracker import IDENTITY, POSTED, listing_fields
 
 HEADERS = ["Posted", "Company", "Role", "Location", "Apply URL", "Status", "Notes"]
 TAB = "Jobs"
 SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 ROW = re.compile(r"^- \[([ xX])\] (.*?) · \[Apply\]\((https://[^ )]+)\) ")
+HYPERLINK = re.compile(r'^=HYPERLINK\("((?:[^"]|"")*)"', re.I)
+
+
+def sheet_url(value):
+    text = str(value).strip()
+    match = HYPERLINK.match(text)
+    if match:
+        return match[1].replace('""', '"')
+    return text
 
 
 def tracker_rows(markdown):
     result = []
     for line in markdown.splitlines():
-        if not IDENTITY.search(line):
+        identity = IDENTITY.search(line)
+        if not identity:
             continue
         match = ROW.match(line)
         if not match:
             raise ValueError("A job tracker row could not be read")
         checked, label, url = match.groups()
-        parts = label.split(" · ")
-        if len(parts) != 4:
-            raise ValueError("A job tracker row has unexpected fields")
-        # The exact timestamp is recorded separately from the displayed date.
-        _, company, role, location = parts
+        company, role, location = listing_fields(label, url, identity[1])
         date = POSTED.search(line)
-        fields = [re.sub(r"\\([\\*_{}\[\]()<>!#&])", r"\1", part)
-                  for part in (company, role, location)]
         result.append([
-            date[1][:10] if date else "", *fields, canonical_url(url),
+            date[1][:10] if date else "", company, role, location, canonical_url(url),
             "Applied" if checked.lower() == "x" else "Not applied", "",
         ])
     return result
@@ -48,15 +52,18 @@ def sync_missing(session, spreadsheet_id, rows):
         raise ValueError("Use the spreadsheet ID from the Google Sheets link")
     base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
     values_url = base + "/values/" + quote(f"{TAB}!A1:G", safe="")
-    response = session.get(values_url, timeout=30)
+    response = session.get(values_url, params={"valueRenderOption": "FORMULA"}, timeout=30)
     response.raise_for_status()
     existing = response.json().get("values", [])
-    if existing and existing[0] != HEADERS:
+    if existing and [str(cell).strip() for cell in existing[0]] != HEADERS:
         raise ValueError("The Jobs tab header does not match the job tracker")
     known = set()
     for row in existing[1:]:
         if len(row) >= 5 and row[4]:
-            known.add(canonical_url(row[4]))
+            try:
+                known.add(canonical_url(sheet_url(row[4])))
+            except ValueError:
+                continue
     pending = []
     for row in rows:
         if row[4] not in known:

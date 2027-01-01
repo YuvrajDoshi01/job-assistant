@@ -66,7 +66,7 @@ Each workflow run syncs the tracker after its update and inserts new jobs direct
 including on retries. Edit Status and Notes directly in the sheet. The sync keeps
 existing rows intact and uses the GitHub checkbox only for a newly imported row.
 
-The tracker also accepts US Fall 2027 software engineering and quantitative research co-ops. These use the existing tracker and Google Sheets Jobs tab. Active, dated Fall co-ops can be added on first discovery even if their posting date predates the Summer tracker cutoff.
+The tracker also accepts US Fall 2027 software, AI/ML, quant, and trading internships and co-ops. These use the existing tracker and Google Sheets Jobs tab. Active, dated Fall roles can be added on first discovery even if their posting date predates the Summer tracker cutoff.
 
 Scheduled and manually dispatched Actions scans use the original publication timestamp to keep only postings from today in America/New_York. This applies across all configured sources. Future timestamps are skipped. Eligible jobs with a date are sorted newest first. Jobs without a date can be added with a blank Posted cell if their normalized application link is new. Existing tracker rows stay in place.
 
