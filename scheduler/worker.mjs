@@ -1,15 +1,32 @@
 const workflow =
   "https://api.github.com/repos/YuvrajDoshi01/job-assistant/actions/workflows/job-assistant.yml";
 
+const SLOTS = new Map([
+  [5, { minute: 2, batch: "1" }],
+  [13, { minute: 10, batch: "2" }],
+  [20, { minute: 17, batch: "3" }],
+  [28, { minute: 25, batch: "4" }],
+  [35, { minute: 32, batch: "1" }],
+  [43, { minute: 40, batch: "2" }],
+  [50, { minute: 47, batch: "3" }],
+  [58, { minute: 55, batch: "4" }],
+]);
+
+export function resolveSlot(scheduledTime) {
+  const date = new Date(scheduledTime);
+  const entry = SLOTS.get(date.getUTCMinutes());
+  if (!entry) return null;
+  const slot = new Date(date);
+  slot.setUTCMinutes(entry.minute, 0, 0);
+  return { slot, inputs: { scan_mode: "full", greenhouse_batch: entry.batch } };
+}
+
 export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) {
   if (!token) throw new Error("Missing GITHUB_WORKFLOW_TOKEN secret");
 
-  const slot = new Date(scheduledTime);
-  slot.setUTCMinutes(7, 0, 0);
-  const hour = slot.getUTCHours();
-  const inputs = hour % 6 === 0
-    ? { scan_mode: "full", greenhouse_batch: String(hour / 6 + 1) }
-    : { scan_mode: "quick" };
+  const resolved = resolveSlot(scheduledTime);
+  if (!resolved) return "Not a scheduled fallback slot";
+  const { slot, inputs } = resolved;
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
@@ -37,7 +54,7 @@ export async function dispatchIfMissing(token, scheduledTime, fetchRun = fetch) 
 
 export default {
   async scheduled(controller, env) {
-    if (new Date(controller.scheduledTime).getUTCMinutes() !== 12) return;
+    if (!SLOTS.has(new Date(controller.scheduledTime).getUTCMinutes())) return;
     console.log(await dispatchIfMissing(env.GITHUB_WORKFLOW_TOKEN, controller.scheduledTime));
   },
 };

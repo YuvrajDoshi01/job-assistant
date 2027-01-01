@@ -2,18 +2,17 @@ name: Job assistant
 
 on:
   schedule:
-    - cron: "7 1-5,7-11,13-17,19-23 * * *"
-    - cron: "7 0 * * *"
-    - cron: "7 6 * * *"
-    - cron: "7 12 * * *"
-    - cron: "7 18 * * *"
+    - cron: "2,32 * * * *"
+    - cron: "10,40 * * * *"
+    - cron: "17,47 * * * *"
+    - cron: "25,55 * * * *"
   workflow_dispatch:
     inputs:
       scan_mode:
         description: "Quick feeds or a full scan with one Greenhouse batch"
         type: choice
         options: [quick, full]
-        default: quick
+        default: full
       greenhouse_batch:
         description: "Optional Greenhouse batch number (1–4) for a full scan"
         type: string
@@ -75,14 +74,14 @@ jobs:
           SCAN_MODE: ${{ inputs.scan_mode }}
           BATCH: ${{ inputs.greenhouse_batch }}
         run: |
-          mode=quick
+          mode=full
           batch=
           case "$SCHEDULE" in
-            "7 0 * * *") mode=full; batch=1 ;;
-            "7 6 * * *") mode=full; batch=2 ;;
-            "7 12 * * *") mode=full; batch=3 ;;
-            "7 18 * * *") mode=full; batch=4 ;;
-            "") mode=${SCAN_MODE:-quick}; batch=$BATCH ;;
+            "2,32 * * * *") mode=full; batch=1 ;;
+            "10,40 * * * *") mode=full; batch=2 ;;
+            "17,47 * * * *") mode=full; batch=3 ;;
+            "25,55 * * * *") mode=full; batch=4 ;;
+            "") mode=${SCAN_MODE:-full}; batch=$BATCH ;;
           esac
           if [[ -n "$batch" && ! "$batch" =~ ^[1-4]$ ]]; then
             echo "::error::Greenhouse batch must be between 1 and 4"

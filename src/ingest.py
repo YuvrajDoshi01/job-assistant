@@ -559,7 +559,7 @@ def ingest(feeds, seen, limit, *, diagnostics=None):
                 batches = DIRECTORY_BATCHES if hourly else {"greenhouse": 64}
                 explicit_batch = os.environ.get("GREENHOUSE_BATCH_NUMBER")
                 batch_number = int(explicit_batch or run_number)
-                directory_run = int(now.timestamp() // (6 * 3600)) if explicit_batch else run_number
+                directory_run = run_number
                 sources = list(directory_boards(
                     directory.text, directory_run, batches,
                     greenhouse_shards=GREENHOUSE_SHARDS if hourly else 0,
