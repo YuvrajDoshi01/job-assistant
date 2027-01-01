@@ -106,7 +106,7 @@ class PipelineTests(unittest.TestCase):
                 ["2026-09-29T02:51:15+00:00", "2026-12-29T00:00:00+00:00", None],
             )
 
-    def test_quick_scan_keeps_direct_feeds_and_skips_only_the_directories(self):
+    def test_scan_always_includes_directories(self):
         fast = {"type": "simplify", "url": URL}
         pinned = {"type": "greenhouse", "board": "pinned", "company": "Pinned"}
         directory = {"type": "ats_directory", "url": URL}
@@ -115,7 +115,7 @@ class PipelineTests(unittest.TestCase):
                 patch.object(orchestrator, "ingest", return_value=([], 0)) as ingest_jobs, \
                 patch.dict(os.environ, {"JOB_SCAN_MODE": "quick"}):
             orchestrator.run(args, self.directory / "state.json")
-        self.assertEqual(ingest_jobs.call_args.args[0], [fast, pinned])
+        self.assertEqual(ingest_jobs.call_args.args[0], [fast, directory, pinned])
 
     def test_explicit_greenhouse_batch_keeps_other_ats_rotating(self):
         csv_data = "ats,slug,company_name\n" + "\n".join(

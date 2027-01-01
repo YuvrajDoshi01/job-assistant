@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       scan_mode:
-        description: "Quick feeds or a full scan with one Greenhouse batch"
+        description: "Full scan with one Greenhouse batch (kept for dispatcher compatibility)"
         type: choice
-        options: [quick, full]
+        options: [full]
         default: full
       greenhouse_batch:
         description: "Optional Greenhouse batch number (1–4) for a full scan"
@@ -77,11 +77,11 @@ jobs:
           mode=full
           batch=
           case "$SCHEDULE" in
-            "2,32 * * * *") mode=full; batch=1 ;;
-            "10,40 * * * *") mode=full; batch=2 ;;
-            "17,47 * * * *") mode=full; batch=3 ;;
-            "25,55 * * * *") mode=full; batch=4 ;;
-            "") mode=${SCAN_MODE:-full}; batch=$BATCH ;;
+            "2,32 * * * *") batch=1 ;;
+            "10,40 * * * *") batch=2 ;;
+            "17,47 * * * *") batch=3 ;;
+            "25,55 * * * *") batch=4 ;;
+            "") batch=$BATCH ;;
           esac
           if [[ -n "$batch" && ! "$batch" =~ ^[1-4]$ ]]; then
             echo "::error::Greenhouse batch must be between 1 and 4"
@@ -189,7 +189,7 @@ jobs:
 
   sheets:
     needs: [draft, tracker]
-    if: ${{ always() && vars.JOB_SHEET_ID != '' && (needs.tracker.result == 'success' || (needs.tracker.result == 'skipped' && (needs.draft.outputs.scan_mode == 'full' || github.event_name == 'workflow_dispatch' && inputs.sync_sheet))) }}
+    if: ${{ always() && vars.JOB_SHEET_ID != '' && (needs.tracker.result == 'success' || needs.tracker.result == 'skipped') }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
